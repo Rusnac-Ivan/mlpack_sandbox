@@ -10,7 +10,10 @@ background thread and visualises it with Dear ImGui / ImPlot:
   shared x axis; progress bar and a *Stop training* button.
 * **Evaluation** (test set, after training) – confusion matrix, accuracy per digit,
   confidence histograms for correct vs. wrong predictions and a gallery of misclassified images.
-* **Network** – the first conv layer's kernels updating live during training, the feature
+* **Network** – a node-and-edge graph of the whole network (one node per feature map or
+  digit, edges sized by kernel strength, and the per-map contributions to each digit's score
+  for your drawing; hover over a node for its activation map and kernels), the first conv
+  layer's kernels updating live during training, the feature
   maps your drawing produces in both conv layers, and weight/gradient histograms per layer.
 * **Data** – a 2-D PCA of 1,000 held-out images colored by digit, computed from the raw
   pixels, the 256 features after the second pooling layer, or the 10 logits; the network
@@ -57,3 +60,17 @@ mlpack_sandbox [path/to/MNIST_DATABASE]
 ```
 
 Without an argument the `MNIST_DATABASE` directory of this repository is used.
+
+## Changing the network
+
+The layers are defined in `BuildArchitecture()` in `source/MVC/Model.cpp`. All views read
+the structure from the built network (layer types, output shapes, parameter layout), so
+the graph, filters, feature maps, histograms and embeddings follow any change. The
+network must take the 28x28 image as input and end with `Linear(10)` + `LogSoftMax`.
+Convolution, max/mean pooling and linear layers get their own column in the graph;
+activation functions are shown merged into the layer before them. The layer list is
+printed at startup, e.g.:
+
+```
+Network: conv1 6@24x24 -> pool1 6@12x12 -> conv2 16@8x8 -> pool2 16@4x4 -> dense1 10 (5142 parameters)
+```

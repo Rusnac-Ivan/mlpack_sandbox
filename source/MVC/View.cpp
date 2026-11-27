@@ -1,6 +1,7 @@
 #include "View.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -220,6 +221,8 @@ void View::PullModelData(const Model& model)
 {
     model.CopyNewHistory(mHistory);
     model.CopyNewAccuracy(mAccuracy);
+    if (!mArchitecture)
+        mArchitecture = model.GetArchitecture();
     mSnapshot = model.GetSnapshot();
     if (!mEvaluation)
         mEvaluation = model.GetEvaluation();
@@ -534,6 +537,11 @@ void View::DrawNetworkWindow(const Model::Status& status)
     {
         if (ImGui::BeginTabBar("##network_tabs"))
         {
+            if (ImGui::BeginTabItem("Graph"))
+            {
+                DrawGraph();
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("Filters"))
             {
                 DrawFilters();
@@ -557,45 +565,591 @@ void View::DrawNetworkWindow(const Model::Status& status)
     ImGui::End();
 }
 
+namespace
+{
+    using Kind = Model::LayerInfo::Kind;
+
+    const ImVec4 POSITIVE_COLOR(0.25f, 0.55f, 0.95f, 1.f);   // Same convention as the RdBu colormap.
+    const ImVec4 NEGATIVE_COLOR(0.92f, 0.32f, 0.25f, 1.f);
+
+    //! Mean activation of each map (clamped at 0), scaled so the strongest map of the layer is 1.
+    std::vector<float> NormalizedMapMeans(const std::vector<float>& maps, int count)
+    {
+        std::vector<float> means;
+        if (maps.empty() || count <= 0 || maps.size() % size_t(count) != 0)
+            return means;
+        const size_t perMap = maps.size() / size_t(count);
+        means.resize(size_t(count));
+        float largest = 1e-6f;
+        for (int i = 0; i < count; ++i)
+        {
+            double sum = 0.0;
+            for (size_t k = 0; k < perMap; ++k)
+                sum += maps[size_t(i) * perMap + k];
+            means[i] = std::max(0.f, float(sum / double(perMap)));
+            largest = std::max(largest, means[i]);
+        }
+        for (float& v : means)
+            v /= largest;
+        return means;
+    }
+
+    float L2Norm(const float* values, size_t count)
+    {
+        double sum = 0.0;
+        for (size_t i = 0; i < count; ++i)
+            sum += double(values[i]) * values[i];
+        return float(std::sqrt(sum));
+    }
+
+    ImU32 WithAlpha(ImVec4 color, float alpha)
+    {
+        color.w *= alpha;
+        return ImGui::GetColorU32(color);
+    }
+
+    //! Name of the stage (conv/pool/dense layer) whose displayed output is layer `layer`.
+    std::string StageName(const Model::Architecture& arch, int layer)
+    {
+        for (int s : arch.stages)
+            if (s <= layer && layer <= arch.layers[s].displayLayer)
+                return arch.layers[s].name;
+        return layer >= 0 && layer < int(arch.layers.size()) ? arch.layers[layer].name : std::string("input");
+    }
+
+    //! "conv1 + LeakyReLU" for a stage whose display layer is an activation function.
+    std::string StageTitle(const Model::Architecture& arch, int stage)
+    {
+        const Model::LayerInfo& info = arch.layers[stage];
+        std::string title = info.name;
+        for (int i = stage + 1; i <= info.displayLayer; ++i)
+            title += " + " + arch.layers[i].type;
+        return title;
+    }
+
+    //! Columns that fit `count` cells of the given aspect ratio (width / height) into `area`.
+    int FitColumns(int count, float cellAspect, ImVec2 area)
+    {
+        int best = 1;
+        float bestCell = 0.f;
+        for (int cols = 1; cols <= count; ++cols)
+        {
+            const int rows = (count + cols - 1) / cols;
+            const float cell = std::min(area.x / float(cols), area.y / float(rows) * cellAspect);
+            if (cell > bestCell)
+            {
+                bestCell = cell;
+                best = cols;
+            }
+        }
+        return best;
+    }
+
+    /*!
+     * Connections into a stage, one value per (target node, source node), from the
+     * stage's parameters and (optionally) the activations of its input:
+     *  - convolution: L2 norm of the kernel, times the source map's relative activation;
+     *  - pooling: 1-to-1, no weights;
+     *  - dense: with activations, the exact contribution of the source map's values to the
+     *    target (sum of weight x input); otherwise the L2 norm of the connecting weights.
+     */
+    struct Connections
+    {
+        std::vector<float> values;      //!< [target * sources + source]; empty: draw nothing.
+        float maxAbs = 1e-9f;
+        bool isSigned = false;          //!< Values are signed contributions.
+        bool oneToOne = false;
+        bool limited = false;           //!< Draw only the strongest per target.
+    };
+
+    Connections ComputeConnections(const Model::LayerInfo& info, const Model::NetworkSnapshot::Layer* params,
+                                   int sources, const std::vector<float>* input, const std::vector<float>& sourceValues)
+    {
+        Connections result;
+        const int targets = info.output.maps;
+        if (info.kind == Kind::Pooling)
+        {
+            result.oneToOne = sources == targets;
+            return result;
+        }
+        if (!params || info.input.maps != sources)
+            return result;
+        const std::vector<float>& w = params->weights;
+        result.values.assign(size_t(targets) * sources, 0.f);
+
+        if (info.kind == Kind::Convolution)
+        {
+            const size_t kernel = size_t(info.kernelWidth) * info.kernelHeight;
+            if (w.size() < kernel * targets * sources)
+                return Connections();
+            for (int o = 0; o < targets; ++o)
+                for (int i = 0; i < sources; ++i)
+                {
+                    const float scale = sourceValues.empty() ? 1.f : sourceValues[i];
+                    result.values[size_t(o) * sources + i] = L2Norm(w.data() + (size_t(o) * sources + i) * kernel, kernel) * scale;
+                }
+        }
+        else if (info.kind == Kind::Dense)
+        {
+            const size_t in = size_t(info.input.Size()), out = size_t(targets), group = size_t(info.input.MapSize());
+            if (w.size() < in * out)
+                return Connections();
+            const bool withInput = input && input->size() == in;
+            result.isSigned = withInput;
+            result.limited = true;
+            for (int o = 0; o < targets; ++o)
+                for (int i = 0; i < sources; ++i)
+                {
+                    double sum = 0.0;
+                    for (size_t k = 0; k < group; ++k)
+                    {
+                        const size_t f = size_t(i) * group + k;
+                        const double weight = w[f * out + size_t(o)];
+                        sum += withInput ? weight * (*input)[f] : weight * weight;
+                    }
+                    result.values[size_t(o) * sources + i] = withInput ? float(sum) : float(std::sqrt(sum));
+                }
+        }
+        result.maxAbs = std::max(1e-9f, MaxAbs(result.values.data(), result.values.size()));
+        return result;
+    }
+}
+
+/*
+ * The network as nodes and connections, built from Model::Architecture. A
+ * convolutional layer has thousands of neurons that share their weights, so the
+ * graph uses one node per feature map (one per neuron for dense layers) and one
+ * edge per kernel (input map -> output map). Edges into a dense layer show how
+ * much each source map adds to the target (or, without a prediction, how large
+ * the connecting weights are).
+ */
+void View::DrawGraph()
+{
+    if (!mArchitecture)
+    {
+        ImGui::TextUnformatted("Waiting for the network to be built ...");
+        return;
+    }
+    const Model::Architecture& arch = *mArchitecture;
+    const Model::Prediction& p = mPrediction;
+    const bool hasPrediction = p.digit >= 0 && p.activations.size() == arch.layers.size();
+    const bool hasWeights = mSnapshot != nullptr;
+    const int stageCount = int(arch.stages.size());
+
+    ImGui::SetNextItemWidth(ImGui::GetFontSize() * 7.f);
+    ImGui::SliderInt("Dense edges per node", &mGraphEdgesPerDigit, 1, 32);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::BeginItemTooltip())
+    {
+        ImGui::PushTextWrapPos(ImGui::GetFontSize() * 28.f);
+        ImGui::TextUnformatted(
+            "One node per feature map (convolution/pooling) or per neuron (dense). Edge thickness is the "
+            "strength of the kernel connecting two maps; with a drawn digit it is also scaled by how "
+            "active the source map is.\n\nEdges into a dense layer show how much each source adds to "
+            "the target's value: blue pushes it up, red down. Only the strongest ones per node are "
+            "drawn; hover over a node to see all of its connections.");
+        ImGui::PopTextWrapPos();
+        ImGui::EndTooltip();
+    }
+    ImGui::SameLine();
+    if (!hasWeights)
+        ImGui::TextDisabled("Waiting for training to start ...");
+    else if (!hasPrediction)
+        ImGui::TextDisabled("Draw a digit to see the activations.");
+    else
+        ImGui::TextDisabled("Prediction: %d (%.0f%%)", p.digit, 100.f * p.probabilities[p.digit]);
+    if (stageCount == 0)
+        return;
+
+    // --- Columns ----------------------------------------------------------------
+    struct Column
+    {
+        int layer = -1;             //!< Architecture layer (a stage).
+        int nodes = 0;
+        float x = 0.f, radius = 0.f;
+        std::vector<float> values;  //!< Node intensity in [0, 1]; empty without a prediction.
+        Connections in;             //!< Edges from the previous column (or the input image).
+    };
+    std::vector<Column> columns(static_cast<size_t>(stageCount));
+    for (int c = 0; c < stageCount; ++c)
+    {
+        Column& column = columns[c];
+        column.layer = arch.stages[c];
+        const Model::LayerInfo& info = arch.layers[column.layer];
+        column.nodes = info.output.maps;
+        if (hasPrediction)
+        {
+            if (column.layer == arch.logitsLayer)
+                column.values.assign(p.probabilities.begin(), p.probabilities.end());
+            else
+                column.values = NormalizedMapMeans(p.activations[info.displayLayer], column.nodes);
+        }
+        const int sources = c == 0 ? 1 : columns[c - 1].nodes;
+        const std::vector<float>* input = hasPrediction && column.layer > 0 ? &p.activations[column.layer - 1] : nullptr;
+        static const std::vector<float> none;
+        column.in = ComputeConnections(info, hasWeights ? mSnapshot->Find(column.layer) : nullptr, sources, input,
+                                       c > 0 ? columns[c - 1].values : none);
+    }
+
+    // --- Layout -----------------------------------------------------------------
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const ImVec2 size(std::max(avail.x, 320.f), std::max(avail.y, 220.f));
+    const ImVec2 p1(p0.x + size.x, p0.y + size.y);
+    ImGui::InvisibleButton("##graph", size);
+    const bool canvasHovered = ImGui::IsItemHovered();
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+
+    const float lineHeight = ImGui::GetTextLineHeight();
+    const float top = p0.y + 4.f;
+    const float height = std::max(50.f, size.y - 2.f * lineHeight - 12.f);   // Column titles below.
+    const float labelWidth = ImGui::CalcTextSize("9 100%").x + 10.f;
+    const float left = p0.x + 4.f;
+    const float right = p1.x - labelWidth;
+    const float imageSize = std::min(height * 0.3f, (right - left) / float(stageCount + 1) * 0.8f);
+    const float gap = (right - left - imageSize) / float(stageCount);
+    for (int c = 0; c < stageCount; ++c)
+    {
+        Column& column = columns[c];
+        column.x = left + imageSize + gap * (float(c) + 0.5f);
+        column.radius = std::clamp(0.36f * height / float(column.nodes), 1.5f, std::min(12.f, gap * 0.2f));
+    }
+    const auto center = [&](int c, int i) {
+        return ImVec2(columns[c].x, top + (float(i) + 0.5f) * height / float(columns[c].nodes));
+    };
+    const ImVec2 imageMin(left, top + 0.5f * (height - imageSize));
+    const ImVec2 imageMax(left + imageSize, imageMin.y + imageSize);
+
+    // --- Hit test -----------------------------------------------------------------
+    int hoveredColumn = -1, hoveredNode = -1;   // hoveredColumn -2: the input image.
+    if (canvasHovered)
+    {
+        if (mouse.x >= imageMin.x && mouse.x <= imageMax.x && mouse.y >= imageMin.y && mouse.y <= imageMax.y)
+            hoveredColumn = -2;
+        for (int c = 0; c < stageCount && hoveredColumn == -1; ++c)
+        {
+            if (std::abs(mouse.x - columns[c].x) > columns[c].radius + 3.f)
+                continue;
+            // Nearest node of the column.
+            const float spacing = height / float(columns[c].nodes);
+            const int i = std::clamp(int((mouse.y - top) / spacing), 0, columns[c].nodes - 1);
+            const ImVec2 at = center(c, i);
+            const float reach = std::max(columns[c].radius, 0.5f * spacing) + 1.f;
+            if (std::abs(mouse.y - at.y) <= reach)
+            {
+                hoveredColumn = c;
+                hoveredNode = i;
+            }
+        }
+    }
+    const auto touches = [&](int column, int node) { return hoveredColumn == column && hoveredNode == node; };
+
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    draw->PushClipRect(p0, p1, true);
+    const ImVec4 textColor = ImGui::GetStyleColorVec4(ImGuiCol_Text);
+
+    // strength in [-1, 1]; the sign only matters when `isSigned` is true.
+    const auto drawEdge = [&](ImVec2 a, ImVec2 b, float strength, bool isSigned, bool highlighted) {
+        const float s = std::min(1.f, std::abs(strength));
+        float alpha = 0.04f + 0.7f * s * s * s;     // Fade weak edges out so the strong ones stand out.
+        if (highlighted)
+            alpha = std::max(alpha, 0.45f);
+        else if (hoveredColumn != -1)
+            alpha *= 0.15f;
+        const ImVec4 color = !isSigned ? textColor : (strength >= 0.f ? POSITIVE_COLOR : NEGATIVE_COLOR);
+        const float bend = (b.x - a.x) * 0.5f;
+        draw->AddBezierCubic(a, ImVec2(a.x + bend, a.y), ImVec2(b.x - bend, b.y), b,
+                             WithAlpha(color, alpha), 0.5f + 2.5f * s * s);
+    };
+
+    // --- Edges --------------------------------------------------------------------
+    std::vector<int> order;
+    for (int c = 0; c < stageCount; ++c)
+    {
+        const Column& column = columns[c];
+        const int sources = c == 0 ? 1 : columns[c - 1].nodes;
+        const auto source = [&](int i) {
+            if (c == 0)
+                return ImVec2(imageMax.x, top + 0.5f * height);
+            const ImVec2 at = center(c - 1, i);
+            return ImVec2(at.x + columns[c - 1].radius, at.y);
+        };
+        const auto sourceHovered = [&](int i) { return c == 0 ? hoveredColumn == -2 : touches(c - 1, i); };
+
+        if (column.in.oneToOne)
+        {
+            for (int m = 0; m < column.nodes; ++m)
+            {
+                const ImVec2 target = center(c, m);
+                drawEdge(source(m), ImVec2(target.x - column.radius, target.y), 0.6f, false,
+                         sourceHovered(m) || touches(c, m));
+            }
+            continue;
+        }
+        if (column.in.values.empty())
+            continue;
+
+        order.resize(size_t(sources));
+        const int keep = column.in.limited ? std::min(mGraphEdgesPerDigit, sources) : sources;
+        for (int o = 0; o < column.nodes; ++o)
+        {
+            const float* row = column.in.values.data() + size_t(o) * sources;
+            for (int i = 0; i < sources; ++i)
+                order[i] = i;
+            if (keep < sources)
+                std::partial_sort(order.begin(), order.begin() + keep, order.end(),
+                                  [&](int a, int b) { return std::abs(row[a]) > std::abs(row[b]); });
+            const ImVec2 target = center(c, o);
+            for (int rank = 0; rank < sources; ++rank)
+            {
+                const int i = order[rank];
+                const bool highlighted = sourceHovered(i) || touches(c, o);
+                if (rank < keep || highlighted)
+                    drawEdge(source(i), ImVec2(target.x - column.radius, target.y), row[i] / column.in.maxAbs,
+                             column.in.isSigned, highlighted);
+            }
+        }
+    }
+
+    // --- Nodes ----------------------------------------------------------------------
+    if (hasPrediction)
+    {
+        const float cell = imageSize / float(N);
+        for (int r = 0; r < N; ++r)
+            for (int c = 0; c < N; ++c)
+                if (p.input[r][c] > 0.02f)
+                {
+                    const ImVec2 a(imageMin.x + c * cell, imageMin.y + r * cell);
+                    draw->AddRectFilled(a, ImVec2(a.x + cell, a.y + cell), WithAlpha(textColor, p.input[r][c]));
+                }
+    }
+    draw->AddRect(imageMin, imageMax, ImGui::GetColorU32(ImGuiCol_Border), 0.f, 0, hoveredColumn == -2 ? 2.f : 1.f);
+
+    const ImU32 emptyFill = ImGui::GetColorU32(ImGuiCol_FrameBg);
+    const ImU32 border = ImGui::GetColorU32(ImGuiCol_Border);
+    const ImU32 accent = ImGui::GetColorU32(ImGuiCol_PlotHistogram);
+    for (int c = 0; c < stageCount; ++c)
+    {
+        const Column& column = columns[c];
+        const bool isOutput = column.layer == arch.logitsLayer && column.nodes == K;
+        for (int i = 0; i < column.nodes; ++i)
+        {
+            const ImVec2 at = center(c, i);
+            const ImU32 fill = column.values.empty()
+                ? emptyFill
+                : ImGui::GetColorU32(ImPlot::SampleColormap(column.values[i], ImPlotColormap_Viridis));
+            draw->AddCircleFilled(at, column.radius, fill);
+            if (column.radius >= 3.f || touches(c, i))
+                draw->AddCircle(at, column.radius, touches(c, i) ? ImGui::GetColorU32(ImGuiCol_Text) : border,
+                                0, touches(c, i) ? 2.f : 1.f);
+            if (isOutput)
+            {
+                const bool predicted = hasPrediction && i == p.digit;
+                if (predicted)
+                    draw->AddCircle(at, column.radius + 3.f, accent, 0, 2.f);
+                char label[16];
+                if (hasPrediction)
+                    std::snprintf(label, sizeof(label), "%d %3.0f%%", i, 100.f * p.probabilities[i]);
+                else
+                    std::snprintf(label, sizeof(label), "%d", i);
+                draw->AddText(ImVec2(at.x + column.radius + 6.f, at.y - 0.5f * lineHeight),
+                              predicted ? accent : ImGui::GetColorU32(ImGuiCol_Text), label);
+            }
+        }
+    }
+
+    // Column titles.
+    const auto drawTitle = [&](float x, const std::string& title, const std::string& shape) {
+        const float y = top + height + 6.f;
+        draw->AddText(ImVec2(x - 0.5f * ImGui::CalcTextSize(title.c_str()).x, y), ImGui::GetColorU32(ImGuiCol_Text),
+                      title.c_str());
+        draw->AddText(ImVec2(x - 0.5f * ImGui::CalcTextSize(shape.c_str()).x, y + lineHeight),
+                      ImGui::GetColorU32(ImGuiCol_TextDisabled), shape.c_str());
+    };
+    drawTitle(0.5f * (imageMin.x + imageMax.x), "input", std::to_string(N) + "x" + std::to_string(N));
+    for (const Column& column : columns)
+        drawTitle(column.x, arch.layers[column.layer].name, arch.layers[column.layer].output.ToString());
+    draw->PopClipRect();
+
+    // --- Tooltip --------------------------------------------------------------------
+    if (hoveredColumn == -1)
+        return;
+    ImGui::BeginTooltip();
+    if (hoveredColumn == -2)
+    {
+        ImGui::TextUnformatted("Input: the drawing, centered and scaled like MNIST.");
+        ImGui::EndTooltip();
+        return;
+    }
+
+    const Column& column = columns[hoveredColumn];
+    const Model::LayerInfo& info = arch.layers[column.layer];
+    const int node = hoveredNode;
+    const bool isOutput = column.layer == arch.logitsLayer && column.nodes == K;
+    const std::string sourceName = hoveredColumn == 0 ? std::string("the input") : arch.layers[columns[hoveredColumn - 1].layer].name;
+    const bool sourceIsMaps = info.input.MapSize() > 1;
+
+    if (isOutput)
+        ImGui::Text("Digit %d (%s)", node, StageTitle(arch, column.layer).c_str());
+    else
+        ImGui::Text("%s, %s %d", StageTitle(arch, column.layer).c_str(), info.output.MapSize() > 1 ? "map" : "neuron", node);
+
+    if (hasPrediction)
+    {
+        const std::vector<float>& out = p.activations[info.displayLayer];
+        const int mapSize = info.output.MapSize();
+        if (isOutput)
+            ImGui::Text("Probability %.1f%%, score (logit) %.2f", 100.f * p.probabilities[node], out[node]);
+        else if (mapSize > 1)
+        {
+            ImGui::Text("Mean activation: %.3f (relative)", column.values[node]);
+            const float range = std::max(1e-6f, MaxValue(out));
+            HeatmapGrid("##tooltip_map", out.data() + size_t(node) * mapSize, 1, info.output.height, info.output.width,
+                        1, ImGui::GetFontSize() * 8.f, 0.0, range, ImPlotColormap_Viridis);
+        }
+        else
+            ImGui::Text("Value: %.3f", out[node]);
+    }
+
+    if (info.kind == Kind::Convolution && hasWeights)
+    {
+        // The kernels that produce this map, one per input map.
+        if (const Model::NetworkSnapshot::Layer* params = mSnapshot->Find(column.layer))
+        {
+            const int kernel = info.kernelWidth * info.kernelHeight;
+            const int count = info.input.maps;
+            if (params->weights.size() >= size_t(kernel) * count * info.output.maps)
+            {
+                const float* kernels = params->weights.data() + size_t(node) * count * kernel;
+                const float range = std::max(1e-6f, MaxAbs(kernels, size_t(count) * kernel));
+                ImGui::Text("Kernel%s from %s (red < 0 < blue):", count > 1 ? "s" : "", sourceName.c_str());
+                const int gridCols = std::min(count, 8);
+                HeatmapGrid("##tooltip_kernels", kernels, count, info.kernelHeight, info.kernelWidth, gridCols,
+                            ImGui::GetFontSize() * 2.6f * float(gridCols), -range, range, ImPlotColormap_RdBu);
+            }
+        }
+    }
+
+    if (info.kind == Kind::Dense && column.in.isSigned && hasPrediction)
+    {
+        // Split the value into the contributions of the sources.
+        const int sources = hoveredColumn == 0 ? 1 : columns[hoveredColumn - 1].nodes;
+        const float* row = column.in.values.data() + size_t(node) * sources;
+        std::vector<int> ranked(static_cast<size_t>(sources));
+        for (int i = 0; i < sources; ++i)
+            ranked[i] = i;
+        std::sort(ranked.begin(), ranked.end(), [&](int a, int b) { return std::abs(row[a]) > std::abs(row[b]); });
+        if (const Model::NetworkSnapshot::Layer* params = mSnapshot->Find(column.layer))
+        {
+            const size_t biasIndex = size_t(info.input.Size()) * info.output.Size() + node;
+            if (biasIndex < params->weights.size())
+                ImGui::Text("= bias %+.2f", params->weights[biasIndex]);
+        }
+        const int shown = std::min(sources, 6);
+        for (int rank = 0; rank < shown; ++rank)
+            ImGui::Text("  %+.2f from %s %s %d", row[ranked[rank]], sourceName.c_str(),
+                        sourceIsMaps ? "map" : "neuron", ranked[rank]);
+        if (sources > shown)
+            ImGui::TextDisabled("  ... and %d smaller terms", sources - shown);
+    }
+
+    // What this node feeds into the next dense layer.
+    if (hasPrediction && hoveredColumn + 1 < stageCount)
+    {
+        const Column& next = columns[hoveredColumn + 1];
+        if (next.in.isSigned && next.nodes <= K)
+        {
+            ImGui::Text("Adds to %s:", arch.layers[next.layer].name.c_str());
+            for (int o = 0; o < next.nodes; ++o)
+                ImGui::Text("  %d: %+.2f", o, next.in.values[size_t(o) * column.nodes + node]);
+        }
+    }
+    ImGui::EndTooltip();
+}
+
 void View::DrawFilters()
 {
-    if (!mSnapshot || mSnapshot->filters.empty())
+    if (!mArchitecture || !mSnapshot)
     {
         ImGui::TextUnformatted("Waiting for training to start ...");
         return;
     }
-    const std::vector<float>& filters = mSnapshot->filters;
-    const float range = std::max(1e-6f, MaxAbs(filters.data(), filters.size()));
-    ImGui::Text("First conv layer kernels (5x5) at batch %zu. Red = negative, blue = positive.", mSnapshot->batch);
+    // Kernels of the first convolution layer.
+    const Model::Architecture& arch = *mArchitecture;
+    const Model::NetworkSnapshot::Layer* params = nullptr;
+    const Model::LayerInfo* info = nullptr;
+    for (int s : arch.stages)
+        if (arch.layers[s].kind == Kind::Convolution)
+        {
+            info = &arch.layers[s];
+            params = mSnapshot->Find(s);
+            break;
+        }
+    if (!info)
+    {
+        ImGui::TextUnformatted("The network has no convolution layer.");
+        return;
+    }
+    const int kernel = info->kernelWidth * info->kernelHeight;
+    const int count = info->output.maps * info->input.maps;
+    if (!params || params->weights.size() < size_t(kernel) * count)
+        return;
 
-    // 3 x 2 grid of square kernels, as large as the window allows.
-    constexpr int GRID_COLS = 3, GRID_ROWS = (Model::CONV1_MAPS + GRID_COLS - 1) / GRID_COLS;
+    const float* kernels = params->weights.data();
+    const float range = std::max(1e-6f, MaxAbs(kernels, size_t(kernel) * count));
+    ImGui::Text("%s kernels (%dx%d) at batch %zu. Red = negative, blue = positive.", info->name.c_str(),
+                info->kernelWidth, info->kernelHeight, mSnapshot->batch);
+
+    // As large as the window allows.
     const float scaleWidth = 80.f;
     const ImVec2 avail = ImGui::GetContentRegionAvail();
-    const float cell = std::max(20.f, std::min((avail.x - scaleWidth - ImGui::GetStyle().ItemSpacing.x) / GRID_COLS,
-                                               avail.y / GRID_ROWS));
-    HeatmapGrid("##filters", filters.data(), Model::CONV1_MAPS, Model::FILTER_SIZE, Model::FILTER_SIZE,
-                GRID_COLS, cell * GRID_COLS, -range, range, ImPlotColormap_RdBu);
+    const ImVec2 area(avail.x - scaleWidth - ImGui::GetStyle().ItemSpacing.x, avail.y);
+    const float aspect = float(info->kernelWidth) / float(info->kernelHeight);
+    const int gridCols = FitColumns(count, aspect, area);
+    const int gridRows = (count + gridCols - 1) / gridCols;
+    const float cell = std::max(12.f, std::min(area.x / float(gridCols), area.y / float(gridRows) * aspect));
+    HeatmapGrid("##filters", kernels, count, info->kernelHeight, info->kernelWidth, gridCols, cell * float(gridCols),
+                -range, range, ImPlotColormap_RdBu);
     ImGui::SameLine();
-    ImPlot::ColormapScale("##filter_scale", -range, range, ImVec2(scaleWidth, cell * GRID_ROWS), "%.2f", 0, ImPlotColormap_RdBu);
+    ImPlot::ColormapScale("##filter_scale", -range, range, ImVec2(scaleWidth, cell / aspect * float(gridRows)), "%.2f",
+                          0, ImPlotColormap_RdBu);
 }
 
 void View::DrawFeatureMaps()
 {
-    if (mPrediction.conv1Maps.empty() || mPrediction.conv2Maps.empty())
+    if (!mArchitecture || mPrediction.activations.size() != mArchitecture->layers.size())
     {
         ImGui::TextUnformatted("Draw a digit in the Digit window to see the activations it produces.");
         return;
     }
-    const float width = ImGui::GetContentRegionAvail().x;
+    const Model::Architecture& arch = *mArchitecture;
+    constexpr int MAX_COLUMNS = 8;
+    const float cellWidth = ImGui::GetContentRegionAvail().x / float(MAX_COLUMNS);
 
-    ImGui::Text("conv1 + LeakyReLU: %d maps of %dx%d", Model::CONV1_MAPS, Model::CONV1_SIZE, Model::CONV1_SIZE);
-    HeatmapGrid("##conv1_maps", mPrediction.conv1Maps.data(), Model::CONV1_MAPS, Model::CONV1_SIZE, Model::CONV1_SIZE,
-                Model::CONV1_MAPS, width, 0.0, std::max(1e-6f, MaxValue(mPrediction.conv1Maps)), ImPlotColormap_Viridis);
+    if (std::none_of(arch.stages.begin(), arch.stages.end(), [&](int s) { return arch.layers[s].output.MapSize() > 1; }))
+    {
+        ImGui::TextUnformatted("The network has no convolution or pooling layers, so there are no feature maps.");
+        ImGui::TextUnformatted("The Graph tab shows the neurons' values.");
+        return;
+    }
 
-    ImGui::Text("conv2 + LeakyReLU: %d maps of %dx%d", Model::CONV2_MAPS, Model::CONV2_SIZE, Model::CONV2_SIZE);
-    HeatmapGrid("##conv2_maps", mPrediction.conv2Maps.data(), Model::CONV2_MAPS, Model::CONV2_SIZE, Model::CONV2_SIZE,
-                8, width, 0.0, std::max(1e-6f, MaxValue(mPrediction.conv2Maps)), ImPlotColormap_Viridis);
+    // Every convolution / pooling output, at the same cell size.
+    for (int s : arch.stages)
+    {
+        const Model::LayerInfo& info = arch.layers[s];
+        if (info.output.MapSize() <= 1)
+            continue;
+        const std::vector<float>& maps = mPrediction.activations[info.displayLayer];
+        if (maps.size() != size_t(info.output.Size()))
+            continue;
+        ImGui::Text("%s: %d maps of %dx%d", StageTitle(arch, s).c_str(), info.output.maps, info.output.width,
+                    info.output.height);
+        const int gridCols = std::min(info.output.maps, MAX_COLUMNS);
+        const std::string id = "##maps" + std::to_string(s);
+        HeatmapGrid(id.c_str(), maps.data(), info.output.maps, info.output.height, info.output.width, gridCols,
+                    cellWidth * float(gridCols), 0.0, std::max(1e-6f, MaxValue(maps)), ImPlotColormap_Viridis);
+    }
 }
 
 void View::DrawParameterHistograms()
@@ -895,7 +1449,14 @@ void View::DrawEmbeddings(const Model::DatasetInfo& info)
 
     ImGui::RadioButton("Raw pixels (784)", &mEmbeddingSource, 0);
     ImGui::SameLine();
-    ImGui::RadioButton("Pool2 features (256)", &mEmbeddingSource, 1);
+    std::string featureLabel = "Features";
+    if (mArchitecture)
+    {
+        const Model::Architecture& arch = *mArchitecture;
+        featureLabel = StageName(arch, arch.featureLayer) + " features (" +
+                       std::to_string(arch.layers[arch.featureLayer].output.Size()) + ")";
+    }
+    ImGui::RadioButton(featureLabel.c_str(), &mEmbeddingSource, 1);
     ImGui::SameLine();
     ImGui::RadioButton("Logits (10)", &mEmbeddingSource, 2);
 

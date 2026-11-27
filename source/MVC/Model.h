@@ -27,14 +27,47 @@ public:
     static constexpr int IMAGE_SIZE = 28;
     static constexpr int NUM_CLASSES = 10;
 
-    // Architecture constants (see Model.cpp for the layer list).
-    static constexpr int FILTER_SIZE = 5;
-    static constexpr int CONV1_MAPS = 6;
-    static constexpr int CONV1_SIZE = 24;   //!< Spatial size of the first conv layer output.
-    static constexpr int CONV2_MAPS = 16;
-    static constexpr int CONV2_SIZE = 8;    //!< Spatial size of the second conv layer output.
-
     using Image = std::array<std::array<float, IMAGE_SIZE>, IMAGE_SIZE>;
+
+    //! Shape of a layer's input or output: `maps` planes of width x height values.
+    //! One-dimensional data (dense layers) is `maps` values of 1 x 1.
+    struct Shape
+    {
+        int width = 1, height = 1, maps = 1;
+        int Size() const { return width * height * maps; }
+        int MapSize() const { return width * height; }
+        std::string ToString() const;   //!< "6@24x24" or "10".
+    };
+
+    /*!
+     * Description of one layer of the network, read from the network built by
+     * BuildArchitecture() (see Model.cpp), so the views follow any change to it.
+     */
+    struct LayerInfo
+    {
+        enum class Kind { Convolution, Pooling, Dense, Other };
+        Kind kind = Kind::Other;
+        std::string type;               //!< mlpack class name, e.g. "Convolution", "LeakyReLU".
+        std::string name;               //!< Short display name, e.g. "conv1", "pool2", "dense1".
+        Shape input, output;
+        int kernelWidth = 0, kernelHeight = 0;     //!< Convolution only.
+        //! Position of the layer's parameters in the network's parameter vector.
+        //! Convolution: (kernelWidth x kernelHeight) kernels, kernel (out * input.maps + in), then biases.
+        //! Dense: (output.Size() x input.Size()) column-major weights, then biases.
+        size_t weightOffset = 0, weightCount = 0;
+        //! Layer whose output is shown for this layer: itself, or the last of the
+        //! element-wise layers (activation functions) directly after it.
+        int displayLayer = 0;
+    };
+
+    struct Architecture
+    {
+        std::vector<LayerInfo> layers;
+        std::vector<int> stages;        //!< Convolution, pooling and dense layers, in order.
+        int logitsLayer = -1;           //!< The last dense layer (one output per digit).
+        int featureLayer = -1;          //!< The layer that feeds logitsLayer (used for the embeddings).
+        std::string description;        //!< "conv1 6@24x24 -> pool1 6@12x12 -> ...".
+    };
 
     enum class State { Idle, Loading, Training, Testing, Ready, Failed, Cancelled };
 
@@ -63,20 +96,23 @@ public:
         float validation = 0.f;
     };
 
-    //! Copy of the trainable parameters (and their last gradient), taken periodically during training.
+    //! Copy of the trainable parameters (and their last gradient), taken periodically
+    //! during training and once more with the final parameters.
     struct NetworkSnapshot
     {
         struct Layer
         {
+            int layer = 0;                  //!< Index into Architecture::layers.
             std::string name;
-            std::vector<float> weights;
+            std::vector<float> weights;     //!< Layout: see LayerInfo::weightOffset.
             std::vector<float> gradients;
         };
 
         size_t batch = 0;
-        //! First conv layer kernels: CONV1_MAPS blocks of FILTER_SIZE x FILTER_SIZE, row-major.
-        std::vector<float> filters;
-        std::vector<Layer> layers;
+        std::vector<Layer> layers;          //!< Layers that have parameters, in network order.
+
+        //! Parameters of architecture layer `layer` (nullptr if it has none).
+        const Layer* Find(int layer) const;
     };
 
     //! 2-D PCA projection of the embedding sample (see DatasetInfo).
@@ -90,8 +126,8 @@ public:
     struct EmbeddingFrame
     {
         size_t batch = 0;
-        Projection features;                //!< Second pooling layer output (256 values).
-        Projection logits;                  //!< Dense layer output before LogSoftMax (10 values).
+        Projection features;                //!< Output of Architecture::featureLayer.
+        Projection logits;                  //!< Output of Architecture::logitsLayer (before LogSoftMax).
     };
 
     //! Dataset overview, available once the data is loaded.
@@ -132,9 +168,9 @@ public:
         int digit = -1;                                 //!< -1 if the input was empty.
         std::array<float, NUM_CLASSES> probabilities{};
         Image input{};                                  //!< Centered/scaled image fed to the network.
-        //! Activations after each conv + LeakyReLU, one row-major map after another.
-        std::vector<float> conv1Maps;                   //!< CONV1_MAPS x CONV1_SIZE x CONV1_SIZE
-        std::vector<float> conv2Maps;                   //!< CONV2_MAPS x CONV2_SIZE x CONV2_SIZE
+        //! Output of every layer (index = Architecture::layers index). Maps are stored
+        //! one after another, each row-major (LayerInfo::output gives the shape).
+        std::vector<std::vector<float>> activations;
     };
 
     explicit Model(std::string mnistDataPath);
@@ -156,6 +192,8 @@ public:
     void CopyNewHistory(History& history) const;
     //! Append the accuracy points recorded since `points` was last updated.
     void CopyNewAccuracy(std::vector<AccuracyPoint>& points) const;
+    //! Layer structure (nullptr until the network has been built).
+    std::shared_ptr<const Architecture> GetArchitecture() const;
     //! Latest parameter snapshot (nullptr before training starts).
     std::shared_ptr<const NetworkSnapshot> GetSnapshot() const;
     //! Test-set evaluation (nullptr until the state is Ready).
@@ -177,6 +215,7 @@ private:
     //! Called by the optimizer callback once per batch; returns true to stop training.
     bool OnBatch(double loss, double learningRate, size_t batchSize,
                  const double* gradient, size_t gradientSize);
+    //! Publish the current parameters; with a null gradient the previous snapshot's gradients are kept.
     void TakeSnapshot(size_t batch, const double* gradient, size_t gradientSize);
     void MeasureAccuracy(size_t batch);
     void MeasureEmbedding(size_t batch);
@@ -199,6 +238,7 @@ private:
     std::string mMessage;
     History mHistory;
     std::vector<AccuracyPoint> mAccuracy;
+    std::shared_ptr<const Architecture> mArchitecture;     //!< Set once, before training.
     std::shared_ptr<const NetworkSnapshot> mSnapshot;
     std::shared_ptr<const Evaluation> mEvaluation;
     std::shared_ptr<const DatasetInfo> mDatasetInfo;

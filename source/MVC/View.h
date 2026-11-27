@@ -40,6 +40,7 @@ private:
 
     // Tabs / sections.
     void DrawTrainingPlots();
+    void DrawGraph();
     void DrawFilters();
     void DrawFeatureMaps();
     void DrawParameterHistograms();
@@ -65,6 +66,7 @@ private:
     Model::History mHistory;
     std::vector<float> mSmoothedLoss;
     std::vector<Model::AccuracyPoint> mAccuracy;
+    std::shared_ptr<const Model::Architecture> mArchitecture;
     std::shared_ptr<const Model::NetworkSnapshot> mSnapshot;
     std::shared_ptr<const Model::Evaluation> mEvaluation;
     std::shared_ptr<const Model::DatasetInfo> mDatasetInfo;
@@ -72,6 +74,7 @@ private:
 
     // Display options.
     int mSmoothingWindow = 25;
+    int mGraphEdgesPerDigit = 4;        //!< Strongest incoming connections drawn per dense-layer node.
     bool mHideConfusionDiagonal = false;
     bool mNormalizeClassCounts = false;
     int mEmbeddingSource = 2;           //!< 0: raw pixels, 1: pool2 features, 2: logits.

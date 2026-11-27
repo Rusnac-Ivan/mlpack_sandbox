@@ -5,10 +5,31 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <exception>
 #include <iostream>
+#include <stdexcept>
+#include <typeinfo>
+#if defined(__GNUG__)
+#include <cxxabi.h>
+#endif
 
 #include "MNISTReader.h"
+
+std::string Model::Shape::ToString() const
+{
+    if (width == 1 && height == 1)
+        return std::to_string(maps);
+    return std::to_string(maps) + "@" + std::to_string(width) + "x" + std::to_string(height);
+}
+
+const Model::NetworkSnapshot::Layer* Model::NetworkSnapshot::Find(int layer) const
+{
+    for (const Layer& l : layers)
+        if (l.layer == layer)
+            return &l;
+    return nullptr;
+}
 
 namespace
 {
@@ -29,48 +50,190 @@ namespace
     constexpr size_t MAX_MISCLASSIFIED = 48;        // Misclassified test samples kept for display.
     constexpr size_t EMBEDDING_SIZE = 1'000;        // Validation samples projected with PCA.
 
-    // Layer indices (see BuildArchitecture()).
-    constexpr size_t CONV1_ACTIVATION = 1;
-    constexpr size_t CONV2_ACTIVATION = 4;
-    constexpr size_t FEATURE_LAYER = 5;             // Second pooling layer: 4x4x16 = 256 features.
-    constexpr size_t LOGITS_LAYER = 6;              // Dense layer: 10 class scores.
-
     constexpr int N = Model::IMAGE_SIZE;
     constexpr double PI = 3.14159265358979323846;
 
     using FFNType = mlpack::FFN<mlpack::NegativeLogLikelihood, mlpack::HeInitialization>;
 
-    // LeNet-5 like architecture:
-    // 0: 28x28x1 --- conv (6 filters 5x5, stride 1) ---> 24x24x6
-    // 1:         --- LeakyReLU
-    // 2:         --- max pooling (2x2, stride 2) ------> 12x12x6
-    // 3:         --- conv (16 filters 5x5, stride 1) --> 8x8x16
-    // 4:         --- LeakyReLU
-    // 5:         --- max pooling (2x2, stride 2) ------> 4x4x16
-    // 6:         --- dense ----------------------------> 10
-    // 7:         --- LogSoftMax
+    /*
+     * The network. It can be changed freely: the views read the structure from
+     * the built network (see DescribeNetwork()). Requirements: the input is the
+     * 28x28 image, the last Linear layer has NUM_CLASSES outputs and is followed
+     * only by LogSoftMax (the output layer is NegativeLogLikelihood).
+     *
+     * LeNet-5 like architecture:
+     *   28x28x1 --- conv (6 filters 5x5, stride 1) ---> 24x24x6
+     *           --- LeakyReLU
+     *           --- max pooling (2x2, stride 2) ------> 12x12x6
+     *           --- conv (16 filters 5x5, stride 1) --> 8x8x16
+     *           --- LeakyReLU
+     *           --- max pooling (2x2, stride 2) ------> 4x4x16
+     *           --- dense ----------------------------> 10
+     *           --- LogSoftMax
+     */
     void BuildArchitecture(FFNType& net)
     {
-        net.Add<mlpack::Convolution>(Model::CONV1_MAPS, Model::FILTER_SIZE, Model::FILTER_SIZE, 1, 1, 0, 0);
+        /*net.Add<mlpack::Convolution>(6, 5, 5, 1, 1, 0, 0);     // maps, kernel width/height, stride, padding
         net.Add<mlpack::LeakyReLU>();
         net.Add<mlpack::MaxPooling>(2, 2, 2, 2, true);
-        net.Add<mlpack::Convolution>(Model::CONV2_MAPS, Model::FILTER_SIZE, Model::FILTER_SIZE, 1, 1, 0, 0);
+        net.Add<mlpack::Convolution>(16, 5, 5, 1, 1, 0, 0);
         net.Add<mlpack::LeakyReLU>();
         net.Add<mlpack::MaxPooling>(2, 2, 2, 2, true);
         net.Add<mlpack::Linear>(Model::NUM_CLASSES);
         net.Add<mlpack::LogSoftMax>();
+        net.InputDimensions() = { size_t(N), size_t(N) };*/
+
+
+        /*net.Add<mlpack::Convolution>(8, 3, 3, 1, 1, 0, 0);    // 28x28x1  -> 26x26x8
+        net.Add<mlpack::ReLU>();
+        net.Add<mlpack::MaxPooling>(2, 2, 2, 2, true);        //          -> 13x13x8
+        net.Add<mlpack::Convolution>(12, 3, 3, 1, 1, 0, 0);   //          -> 11x11x12
+        net.Add<mlpack::LeakyReLU>();
+        net.Add<mlpack::MaxPooling>(2, 2, 2, 2, true);        //          -> 5x5x12 (floor of 11/2)
+        net.Add<mlpack::Linear>(32);                          // 300      -> 32
+        net.Add<mlpack::LeakyReLU>();
+        net.Add<mlpack::Linear>(Model::NUM_CLASSES);          // 32       -> 10
+        net.Add<mlpack::LogSoftMax>();
+        net.InputDimensions() = { size_t(N), size_t(N) };*/
+
+        
+        net.Add<mlpack::Linear>(16);                      // 784 pixels -> 16
+        net.Add<mlpack::ReLU>();
+        net.Add<mlpack::Linear>(16);                      // 16 -> 16
+        net.Add<mlpack::ReLU>();
+        net.Add<mlpack::Linear>(Model::NUM_CLASSES);      // 16 -> 10
+        net.Add<mlpack::LogSoftMax>();
         net.InputDimensions() = { size_t(N), size_t(N) };
     }
 
-    const char* LayerName(size_t index)
+    //! "class mlpack::LeakyReLUType<arma::Mat<double> >" -> "LeakyReLU".
+    std::string LayerTypeName(const mlpack::Layer<arma::mat>& layer)
     {
-        switch (index)
+        std::string name = typeid(layer).name();
+#if defined(__GNUG__)
+        int status = 0;
+        if (char* demangled = abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &status))
         {
-        case 0: return "conv1 (6 @ 5x5)";
-        case 3: return "conv2 (16 @ 6x5x5)";
-        case 6: return "dense (256 -> 10)";
-        default: return "layer";
+            name = demangled;
+            std::free(demangled);
         }
+#endif
+        name = name.substr(0, name.find('<'));
+        const size_t scope = name.rfind("::");
+        if (scope != std::string::npos)
+            name = name.substr(scope + 2);
+        else if (const size_t space = name.rfind(' '); space != std::string::npos)
+            name = name.substr(space + 1);
+        if (name.size() > 4 && name.compare(name.size() - 4, 4, "Type") == 0)
+            name.resize(name.size() - 4);
+        return name;
+    }
+
+    Model::Shape ToShape(const std::vector<size_t>& dims)
+    {
+        Model::Shape shape;
+        // A vector, possibly reported as (n x 1 x ...) (e.g. Linear's output).
+        if (!dims.empty() && std::all_of(dims.begin() + 1, dims.end(), [](size_t d) { return d == 1; }))
+        {
+            shape.maps = int(dims[0]);      // A vector: one 1x1 "map" per value.
+            return shape;
+        }
+        if (dims.size() >= 2)
+        {
+            shape.width = int(dims[0]);
+            shape.height = int(dims[1]);
+            for (size_t i = 2; i < dims.size(); ++i)
+                shape.maps *= int(dims[i]);
+        }
+        return shape;
+    }
+
+    /*!
+     * Read the layer structure of a network whose parameters have been
+     * initialized. Throws if the network can't classify MNIST digits.
+     */
+    Model::Architecture DescribeNetwork(FFNType& net)
+    {
+        using Kind = Model::LayerInfo::Kind;
+        Model::Architecture arch;
+        const auto& layers = net.Network();
+        std::vector<size_t> inputDims = net.InputDimensions();
+        int convCount = 0, poolCount = 0, denseCount = 0;
+        size_t offset = 0;
+
+        for (size_t i = 0; i < layers.size(); ++i)
+        {
+            mlpack::Layer<arma::mat>* layer = layers[i];
+            Model::LayerInfo info;
+            info.type = LayerTypeName(*layer);
+            info.input = ToShape(inputDims);
+            info.output = ToShape(layer->OutputDimensions());
+            info.weightOffset = offset;
+            info.weightCount = layer->WeightSize();
+            info.displayLayer = int(i);
+            offset += info.weightCount;
+
+            if (auto* conv = dynamic_cast<mlpack::Convolution<arma::mat>*>(layer))
+            {
+                info.kind = Kind::Convolution;
+                info.name = "conv" + std::to_string(++convCount);
+                info.kernelWidth = int(conv->KernelWidth());
+                info.kernelHeight = int(conv->KernelHeight());
+            }
+            else if (dynamic_cast<mlpack::MaxPooling<arma::mat>*>(layer) ||
+                     dynamic_cast<mlpack::MeanPooling<arma::mat>*>(layer))
+            {
+                info.kind = Kind::Pooling;
+                info.name = "pool" + std::to_string(++poolCount);
+            }
+            else if (dynamic_cast<mlpack::Linear<arma::mat>*>(layer))
+            {
+                info.kind = Kind::Dense;
+                info.name = "dense" + std::to_string(++denseCount);
+            }
+            else
+            {
+                info.name = info.type;
+            }
+            if (info.kind != Kind::Other)
+                arch.stages.push_back(int(i));
+            if (info.kind == Kind::Dense)
+                arch.logitsLayer = int(i);
+            arch.layers.push_back(std::move(info));
+            inputDims = layer->OutputDimensions();
+        }
+
+        // Show a layer's output after the activation functions that follow it
+        // (parameter-free layers that keep the shape), but never after the final
+        // (Log)Softmax, so the last dense layer shows the raw class scores.
+        for (int s : arch.stages)
+        {
+            Model::LayerInfo& info = arch.layers[s];
+            for (size_t next = size_t(s) + 1; next < arch.layers.size(); ++next)
+            {
+                const Model::LayerInfo& candidate = arch.layers[next];
+                if (candidate.kind != Kind::Other || candidate.weightCount != 0 ||
+                    candidate.output.Size() != info.output.Size() ||
+                    candidate.type == "LogSoftMax" || candidate.type == "Softmax")
+                    break;
+                info.displayLayer = int(next);
+            }
+        }
+
+        if (arch.logitsLayer < 0 || arch.layers[arch.logitsLayer].output.Size() != Model::NUM_CLASSES)
+            throw std::runtime_error("BuildArchitecture(): the last Linear layer must have " +
+                                     std::to_string(Model::NUM_CLASSES) + " outputs.");
+        if (arch.logitsLayer == 0)
+            throw std::runtime_error("BuildArchitecture(): the network needs at least one layer before the last Linear layer.");
+        arch.featureLayer = arch.logitsLayer - 1;   // The exact input of the classifier.
+
+        for (int s : arch.stages)
+        {
+            if (!arch.description.empty())
+                arch.description += " -> ";
+            arch.description += arch.layers[s].name + " " + arch.layers[s].output.ToString();
+        }
+        return arch;
     }
 
     double CosineStepSize(size_t samplesSeen)
@@ -221,6 +384,7 @@ struct Model::Network
     // accuracy checks, so the network being trained is never disturbed (and
     // its training data is never copied).
     FFNType evaluator;
+    Architecture arch;              //!< Structure of both networks (DescribeNetwork()).
 
     arma::mat validationData, trainEvalData;
     arma::urowvec validationLabels, trainEvalLabels;
@@ -340,6 +504,12 @@ void Model::CopyNewAccuracy(std::vector<AccuracyPoint>& points) const
     AppendNew(points, mAccuracy);
 }
 
+std::shared_ptr<const Model::Architecture> Model::GetArchitecture() const
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    return mArchitecture;
+}
+
 std::shared_ptr<const Model::NetworkSnapshot> Model::GetSnapshot() const
 {
     std::lock_guard<std::mutex> lock(mMutex);
@@ -383,34 +553,35 @@ void Model::TakeSnapshot(size_t batch, const double* gradient, size_t gradientSi
 {
     auto snapshot = std::make_shared<NetworkSnapshot>();
     snapshot->batch = batch;
+    std::shared_ptr<const NetworkSnapshot> previous;
+    if (gradient == nullptr)
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        previous = mSnapshot;
+    }
 
     // The network's parameters (and so the gradient) are the layers' weights
-    // concatenated in layer order.
-    const auto& layers = mNetwork->ffn.Network();
-    size_t offset = 0;
-    for (size_t i = 0; i < layers.size(); ++i)
+    // concatenated in layer order. Convolution kernels are (width x height)
+    // slices; mlpack's "width" axis is our column axis, so every kernel is
+    // already a row-major image.
+    const arma::mat& parameters = mNetwork->ffn.Parameters();
+    const Architecture& arch = mNetwork->arch;
+    for (size_t i = 0; i < arch.layers.size(); ++i)
     {
-        const size_t count = layers[i]->WeightSize();
-        if (count == 0)
+        const LayerInfo& info = arch.layers[i];
+        if (info.weightCount == 0 || info.weightOffset + info.weightCount > parameters.n_elem)
             continue;
 
         NetworkSnapshot::Layer layer;
-        layer.name = LayerName(i);
-        const arma::mat& weights = layers[i]->Parameters();
-        layer.weights.assign(weights.begin(), weights.end());
-        if (offset + count <= gradientSize)
-            layer.gradients.assign(gradient + offset, gradient + offset + count);
-        offset += count;
-
-        if (snapshot->filters.empty())
-        {
-            // Convolution parameters start with the kernels: a (width x height x maps)
-            // cube. mlpack's "width" axis is our column axis, so every kernel slice is
-            // already a row-major FILTER_SIZE x FILTER_SIZE image.
-            const size_t kernelValues = size_t(CONV1_MAPS) * FILTER_SIZE * FILTER_SIZE;
-            if (weights.n_elem >= kernelValues)
-                snapshot->filters.assign(weights.begin(), weights.begin() + kernelValues);
-        }
+        layer.layer = int(i);
+        layer.name = info.name;
+        const double* first = parameters.memptr() + info.weightOffset;
+        layer.weights.assign(first, first + info.weightCount);
+        if (gradient != nullptr && info.weightOffset + info.weightCount <= gradientSize)
+            layer.gradients.assign(gradient + info.weightOffset, gradient + info.weightOffset + info.weightCount);
+        else if (previous)
+            if (const NetworkSnapshot::Layer* old = previous->Find(int(i)))
+                layer.gradients = old->gradients;
         snapshot->layers.push_back(std::move(layer));
     }
 
@@ -440,9 +611,9 @@ void Model::MeasureEmbedding(size_t batch)
         return;
 
     arma::mat features;
-    const arma::mat logits = ForwardThrough(net.evaluator, net.embeddingData, LOGITS_LAYER,
+    const arma::mat logits = ForwardThrough(net.evaluator, net.embeddingData, size_t(net.arch.logitsLayer),
         [&](size_t layer, const arma::mat& activation) {
-            if (layer == FEATURE_LAYER)
+            if (layer == size_t(net.arch.featureLayer))
                 features = activation;
         });
     EmbeddingFrame frame;
@@ -558,8 +729,18 @@ void Model::Run()
             mDatasetInfo = std::move(info);
         }
 
+        // Initialize the parameters now (Train() would otherwise do it) so the
+        // structure can be read. The evaluator only ever receives copies.
         BuildArchitecture(net.ffn);
         BuildArchitecture(net.evaluator);
+        net.ffn.Reset();
+        net.arch = DescribeNetwork(net.ffn);
+        std::cout << "Network: " << net.arch.description << " (" << net.ffn.Parameters().n_elem
+                  << " parameters)" << std::endl;
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mArchitecture = std::make_shared<const Architecture>(net.arch);
+        }
 
         if (mShutdownRequested)
         {
@@ -601,6 +782,7 @@ void Model::Run()
             MeasureAccuracy(mBatches);
             MeasureEmbedding(mBatches);
         }
+        TakeSnapshot(mBatches, nullptr, 0);     // The final parameters, used by Predict().
 
         SetState(State::Testing, mStopRequested ? "Training stopped early. Evaluating on the test set ..."
                                                 : "Evaluating on the test set ...");
@@ -686,14 +868,13 @@ Model::Prediction Model::Predict(const Image& drawing)
     for (int i = 0; i < NUM_CLASSES; ++i)
         prediction.probabilities[i] = float(std::exp(output(i, 0)));
 
-    // Capture the intermediate activations. Each map is stored (width x height)
+    // Capture every layer's output. Each map is stored (width x height)
     // column-major by mlpack, which is row-major in our orientation, so the
     // blocks can be displayed directly.
-    ForwardThrough(ffn, input, CONV2_ACTIVATION, [&](size_t layer, const arma::mat& activation) {
-        if (layer == CONV1_ACTIVATION && activation.n_elem == size_t(CONV1_MAPS) * CONV1_SIZE * CONV1_SIZE)
-            prediction.conv1Maps.assign(activation.begin(), activation.end());
-        if (layer == CONV2_ACTIVATION && activation.n_elem == size_t(CONV2_MAPS) * CONV2_SIZE * CONV2_SIZE)
-            prediction.conv2Maps.assign(activation.begin(), activation.end());
+    const size_t layerCount = mNetwork->arch.layers.size();
+    prediction.activations.resize(layerCount);
+    ForwardThrough(ffn, input, layerCount - 1, [&](size_t layer, const arma::mat& activation) {
+        prediction.activations[layer] = arma::conv_to<std::vector<float>>::from(activation);
     });
     return prediction;
 }
