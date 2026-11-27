@@ -3,48 +3,50 @@
 
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
-#include <MVC/Model.h>
+
+#include <vector>
+
+#include "MVC/Model.h"
 
 class View
 {
-    private:
-        unsigned int mWidth;
-        unsigned int mHeight;
-        GLFWwindow* mGLFWWindow;
-        std::thread mThread;
-        Model* mModel;
+public:
+    View() = default;
+    ~View();
 
-    public:
-        View();
-        ~View();
+    View(const View&) = delete;
+    View& operator=(const View&) = delete;
 
-        bool WindowIsOpen() { return !glfwWindowShouldClose(mGLFWWindow); }
+    //! Create the window, OpenGL context, Dear ImGui and ImPlot. Returns false on failure.
+    bool Create(unsigned int width, unsigned int height, const char* title);
+    //! Tear everything down (safe to call more than once).
+    void Destroy();
 
-        void Create(unsigned int width, unsigned int height, const char* title);
-        void Destroy();
+    bool WindowIsOpen() const { return mWindow != nullptr && !glfwWindowShouldClose(mWindow); }
 
-        void OnInitialize(Model* model);
-        void OnUpdate();
-        void OnFinalize();
+    //! Process events and render one frame.
+    void OnUpdate(Model& model);
 
-        void OnMouseLeftDown(double x, double y);
-        void OnMouseLeftUp(double x, double y);
-        void OnMouseRightDown(double x, double y);
-        void OnMouseRightUp(double x, double y);
-        void OnMouseMiddleDown(double x, double y);
-        void OnMouseMiddleUp(double x, double y);
-        void OnMouseMove(double x, double y);
-        void OnMouseWhell(double offset);
+private:
+    void DrawTrainingWindow(Model& model, const Model::Status& status);
+    void DrawDigitWindow(Model& model, const Model::Status& status);
+    void PaintStroke(double fromX, double fromY, double toX, double toY, bool erase);
+    void Paint(double cx, double cy, bool erase);
 
-        void OnKeyPress(int key);
-        void OnKeyRepeat(int key);
-        void OnKeyRelease(int key);
+    GLFWwindow* mWindow = nullptr;
+    bool mImGuiInitialized = false;
+    bool mShowDemoWindows = false;
 
-        void OnResize(int width, int height);
+    // Local copies of the training history (filled incrementally from the Model).
+    std::vector<float> mLoss;
+    std::vector<float> mGradientNorm;
 
-
+    // Drawing canvas, in [0, 1], row 0 at the top.
+    Model::Image mCanvas{};
+    bool mCanvasDirty = false;
+    bool mStrokeActive = false;
+    double mLastStrokeX = 0.0, mLastStrokeY = 0.0;
+    Model::Prediction mPrediction;
 };
-
-
 
 #endif

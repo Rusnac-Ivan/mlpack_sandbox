@@ -1,24 +1,21 @@
 #include "Application.h"
 
-Application::Application(unsigned int width, unsigned int height, const char* title)
+Application::Application(std::string mnistDataPath)
+    : mModel(std::move(mnistDataPath))
 {
-	mView.Create(width, height, title);
-    MainLoop();
-	mView.Destroy();
 }
 
-Application& Application::Run(unsigned int width, unsigned int height, const char* title)
+int Application::Run(unsigned int width, unsigned int height, const char* title)
 {
-    static Application  instance(width, height, title);
-    return instance;
-}
+    if (!mView.Create(width, height, title))
+        return 1;
 
-void Application::MainLoop()
-{
-	mView.OnInitialize(&mModel);
-	while (mView.WindowIsOpen())
-	{
-		mView.OnUpdate();
-	}
-	mView.OnFinalize();
+    mModel.StartTraining();
+    while (mView.WindowIsOpen())
+        mView.OnUpdate(mModel);
+
+    // Stop the training thread before the window and GL context go away.
+    mModel.Shutdown();
+    mView.Destroy();
+    return 0;
 }

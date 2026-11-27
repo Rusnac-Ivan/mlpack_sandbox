@@ -1,202 +1,324 @@
 #include "Model.h"
 
+#include <mlpack/core.hpp>
+#include <mlpack/methods/ann/ann.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <exception>
 #include <iostream>
+
 #include "MNISTReader.h"
-#include <mlpack_sandbox-version.h>
 
-Model::Model()
+namespace
 {
-    std::string mnist_data_path(MLPACK_SANDBOX_MNIST_DATA_PATH);
+    // Training hyper-parameters.
+    constexpr size_t MAX_ITERATIONS = 80'000;   // Number of samples visited (~1.3 epochs).
+    constexpr double STEP_SIZE = 1.2e-3;
+    constexpr size_t BATCH_SIZE = 100;
+    constexpr size_t TEST_CHUNK = 1000;          // Test samples predicted per chunk.
 
-    MNISTReader reader;
+    constexpr int N = Model::IMAGE_SIZE;
 
-    std::string train_labels_full_name(mnist_data_path + "/training/train-labels.idx1-ubyte");
-    std::string train_data_full_name(mnist_data_path + "/training/train-images.idx3-ubyte");
-
-    std::string test_labels_full_name(mnist_data_path + "/testing/t10k-labels.idx1-ubyte");
-    std::string test_data_full_name(mnist_data_path + "/testing/t10k-images.idx3-ubyte");
-
-    reader.Load(train_labels_full_name.c_str(), train_data_full_name.c_str(), mMnistTrainLabels, mMnistTrainData);
-
-    reader.Load(test_labels_full_name.c_str(), test_data_full_name.c_str(), mMnistTestLabels, mMnistTestData);
-}
-Model::~Model(){}
-
-
-
-
-void Model::Train()
-{
- 
-
-    const int L1 = 200; //number of neurons in the first layer
-    const int L2 = 100; //number of neurons in the second layer
-    const int L3 = 100; //number of neurons in the second layer
-
-    const double RATIO = 0.1;
-    const int MAX_ITERATIONS = 80'000;
-    const double STEP_SIZE = 1.2e-3;
-    const int BATCH_SIZE = 100;
-
-    const int INPUT_SIZE = mMnistTrainData.n_rows;
-    const int OUTPUT_SIZE = 10;
-
-
-    /*mNeuralNetwork.Add<mlpack::ann::Linear<> >(INPUT_SIZE, L1);
-    mNeuralNetwork.Add<mlpack::ann::SigmoidLayer<> >();
-    mNeuralNetwork.Add<mlpack::ann::Linear<> >(L1, L2);
-    mNeuralNetwork.Add<mlpack::ann::SigmoidLayer<> >();
-    mNeuralNetwork.Add<mlpack::ann::Linear<> >(L2, L3);
-    mNeuralNetwork.Add<mlpack::ann::SigmoidLayer<> >();
-    mNeuralNetwork.Add<mlpack::ann::Linear<> >(L3, OUTPUT_SIZE);
-    mNeuralNetwork.Add<mlpack::ann::LogSoftMax<> >();*/
-
-
-    // Specify the model architecture.
-    // In this example, the CNN architecture is chosen similar to LeNet-5.
-    // The architecture follows a Conv-ReLU-Pool-Conv-ReLU-Pool-Dense schema. We
-    // have used leaky ReLU activation instead of vanilla ReLU. Standard
-    // max-pooling has been used for pooling. The first convolution uses 6 filters
-    // of size 5x5 (and a stride of 1). The second convolution uses 16 filters of
-    // size 5x5 (stride = 1). The final dense layer is connected to a softmax to
-    // ensure that we get a valid probability distribution over the output classes
-
-    // Layers schema.
-    // 28x28x1 --- conv (6 filters of size 5x5. stride = 1) ---> 24x24x6
-    // 24x24x6 --------------- Leaky ReLU ---------------------> 24x24x6
-    // 24x24x6 --- max pooling (over 2x2 fields. stride = 2) --> 12x12x6
-    // 12x12x6 --- conv (16 filters of size 5x5. stride = 1) --> 8x8x16
-    // 8x8x16  --------------- Leaky ReLU ---------------------> 8x8x16
-    // 8x8x16  --- max pooling (over 2x2 fields. stride = 2) --> 4x4x16
-    // 4x4x16  ------------------- Dense ----------------------> 10
-
-    // Add the first convolution layer.
-    mNeuralNetwork.Add<mlpack::ann::Convolution<>>(1,  // Number of input activation maps.
-        6,  // Number of output activation maps.
-        5,  // Filter width.
-        5,  // Filter height.
-        1,  // Stride along width.
-        1,  // Stride along height.
-        0,  // Padding width.
-        0,  // Padding height.
-        28, // Input width.
-        28  // Input height.
-        );
-
-    // Add first ReLU.
-    mNeuralNetwork.Add<mlpack::ann::LeakyReLU<>>();
-
-    // Add first pooling layer. Pools over 2x2 fields in the input.
-    mNeuralNetwork.Add<mlpack::ann::MaxPooling<>>(2, // Width of field.
-        2, // Height of field.
-        2, // Stride along width.
-        2, // Stride along height.
-        true);
-
-    // Add the second convolution layer.
-    mNeuralNetwork.Add<mlpack::ann::Convolution<>>(6,  // Number of input activation maps.
-        16, // Number of output activation maps.
-        5,  // Filter width.
-        5,  // Filter height.
-        1,  // Stride along width.
-        1,  // Stride along height.
-        0,  // Padding width.
-        0,  // Padding height.
-        12, // Input width.
-        12  // Input height.
-        );
-
-    // Add the second ReLU.
-    mNeuralNetwork.Add<mlpack::ann::LeakyReLU<>>();
-
-    // Add the second pooling layer.
-    mNeuralNetwork.Add<mlpack::ann::MaxPooling<>>(2, 2, 2, 2, true);
-
-    // Add the final dense layer.
-    mNeuralNetwork.Add<mlpack::ann::Linear<>>(16 * 4 * 4, 10);
-    mNeuralNetwork.Add<mlpack::ann::LogSoftMax<>>();
-
-
-    std::cout << "Start training ..." << std::endl;
-
-
-    ens::Adam optimizer(
-        STEP_SIZE,  // Step size of the optimizer.
-        BATCH_SIZE, // Batch size. Number of data points that are used in each
-                    // iteration.
-        0.9,        // Exponential decay rate for the first moment estimates.
-        0.999, // Exponential decay rate for the weighted infinity norm estimates.
-        1e-8,  // Value used to initialise the mean squared gradient parameter.
-        MAX_ITERATIONS, // Max number of iterations.
-        1e-6,           // Tolerance.
-        true
-    );
-
-    mNeuralNetwork.Train(
-        mMnistTrainData,
-        mMnistTrainLabels,
-        optimizer,
-        ens::PrintLoss(),
-        ens::ProgressBar(),
-        *this
-    );
-
-    //ens::PrintLoss();
-    //ens::ProgressBar();
-    //ens::EarlyStopAtMinLoss();
-
-    arma::mat predictionTemp;
-    mNeuralNetwork.Predict(mMnistTestData, predictionTemp);
-
-    arma::mat prediction = arma::zeros<arma::mat>(1, predictionTemp.n_cols);
-
-    for (size_t i = 0; i < predictionTemp.n_cols; ++i)
+    float Sample(const Model::Image& img, float x, float y)
     {
-        // we add 1 to the max index, so that it matches the actual test labels.
-        prediction(i) = arma::as_scalar(arma::find(
-            arma::max(predictionTemp.col(i)) == predictionTemp.col(i), 1)) + 1;
+        // Bilinear sample at pixel coordinates (x, y); outside is 0.
+        const int x0 = int(std::floor(x)), y0 = int(std::floor(y));
+        const float fx = x - x0, fy = y - y0;
+        auto at = [&](int r, int c) {
+            return (r >= 0 && r < N && c >= 0 && c < N) ? img[r][c] : 0.f;
+        };
+        return (1 - fy) * ((1 - fx) * at(y0, x0) + fx * at(y0, x0 + 1)) +
+               fy * ((1 - fx) * at(y0 + 1, x0) + fx * at(y0 + 1, x0 + 1));
     }
 
-    size_t correct = arma::accu(prediction == mMnistTestLabels);
-    double classificationError = 1 - double(correct) / mMnistTestData.n_cols;
-    // Print out the classification error for the testing dataset.
-    std::cout << "\nClassification Error for the Test set: " << classificationError << std::endl;
+    /*!
+     * Make a free-hand drawing look like an MNIST sample: MNIST digits are
+     * scaled to fit a 20x20 box and then centered by their center of mass in
+     * the 28x28 image. Returns false if the drawing is empty.
+     */
+    bool NormalizeLikeMNIST(const Model::Image& in, Model::Image& out)
+    {
+        int top = N, bottom = -1, left = N, right = -1;
+        for (int r = 0; r < N; ++r)
+            for (int c = 0; c < N; ++c)
+                if (in[r][c] > 0.05f)
+                {
+                    top = std::min(top, r); bottom = std::max(bottom, r);
+                    left = std::min(left, c); right = std::max(right, c);
+                }
+        if (bottom < 0)
+            return false;
 
-    //data::Save("model.xml", "model", neural_network, false);
+        const float width = float(right - left + 1), height = float(bottom - top + 1);
+        const float scale = 20.f / std::max(width, height);
+        const float centerX = (left + right + 1) / 2.f, centerY = (top + bottom + 1) / 2.f;
+
+        Model::Image scaled{};
+        double mass = 0, massX = 0, massY = 0;
+        for (int r = 0; r < N; ++r)
+            for (int c = 0; c < N; ++c)
+            {
+                const float sx = centerX + (c + 0.5f - N / 2.f) / scale - 0.5f;
+                const float sy = centerY + (r + 0.5f - N / 2.f) / scale - 0.5f;
+                const float v = std::clamp(Sample(in, sx, sy), 0.f, 1.f);
+                scaled[r][c] = v;
+                mass += v; massX += v * (c + 0.5); massY += v * (r + 0.5);
+            }
+
+        out = {};
+        if (mass <= 0)
+            return false;
+        const int dx = int(std::lround(N / 2.0 - massX / mass));
+        const int dy = int(std::lround(N / 2.0 - massY / mass));
+        for (int r = 0; r < N; ++r)
+            for (int c = 0; c < N; ++c)
+            {
+                const int sr = r - dy, sc = c - dx;
+                if (sr >= 0 && sr < N && sc >= 0 && sc < N)
+                    out[r][c] = scaled[sr][sc];
+            }
+        return true;
+    }
 }
 
-float Model::Predict(float data[][28])
+struct Model::Network
 {
-    const int rows = 28, cols = 28;
-    arma::mat data_;
-    data_.resize(rows * cols, 1);
+    // He initialization suits the LeakyReLU layers. The uniform [-1, 1]
+    // RandomInitialization produced logits in the hundreds (initial loss ~126
+    // instead of ln(10) ~ 2.3) and trained very slowly.
+    mlpack::FFN<mlpack::NegativeLogLikelihood, mlpack::HeInitialization> ffn;
+};
 
-    arma::colvec img_data(rows * cols);
+/*!
+ * ensmallen callback forwarding per-batch loss / gradient norm to the Model and
+ * stopping the optimizer when requested.
+ */
+class TrainingMonitor
+{
+public:
+    explicit TrainingMonitor(Model& model) : mModel(model) {}
 
-    for (uint32_t r = 0; r < rows; ++r)
+    template<typename OptimizerType, typename FunctionType, typename MatType>
+    bool Evaluate(OptimizerType& optimizer, FunctionType&, const MatType&, const double objective)
     {
-        for (uint32_t c = 0; c < cols; ++c)
+        mLastLoss = objective / double(optimizer.BatchSize());
+        return false;
+    }
+
+    template<typename OptimizerType, typename FunctionType, typename MatType, typename GradType>
+    bool Gradient(OptimizerType& optimizer, FunctionType&, const MatType&, const GradType& gradient)
+    {
+        return mModel.OnBatch(mLastLoss, arma::norm(gradient), optimizer.BatchSize());
+    }
+
+private:
+    Model& mModel;
+    double mLastLoss = 0.0;
+};
+
+Model::Model(std::string mnistDataPath)
+    : mNetwork(std::make_unique<Network>()), mDataPath(std::move(mnistDataPath))
+{
+}
+
+Model::~Model()
+{
+    Shutdown();
+}
+
+void Model::StartTraining()
+{
+    if (mThread.joinable())
+        return;
+    mThread = std::thread(&Model::Run, this);
+}
+
+void Model::StopTraining()
+{
+    mStopRequested = true;
+}
+
+void Model::Shutdown()
+{
+    mShutdownRequested = true;
+    mStopRequested = true;
+    if (mThread.joinable())
+        mThread.join();
+}
+
+Model::Status Model::GetStatus() const
+{
+    Status status;
+    status.state = mState.load();
+    status.samplesSeen = mSamplesSeen.load();
+    status.totalSamples = mTotalSamples.load();
+    std::lock_guard<std::mutex> lock(mMutex);
+    status.message = mMessage;
+    status.testAccuracy = mTestAccuracy;
+    return status;
+}
+
+void Model::CopyNewHistory(std::vector<float>& loss, std::vector<float>& gradientNorm) const
+{
+    std::lock_guard<std::mutex> lock(mMutex);
+    if (loss.size() < mLoss.size())
+        loss.insert(loss.end(), mLoss.begin() + loss.size(), mLoss.end());
+    if (gradientNorm.size() < mGradientNorm.size())
+        gradientNorm.insert(gradientNorm.end(), mGradientNorm.begin() + gradientNorm.size(), mGradientNorm.end());
+}
+
+bool Model::OnBatch(double loss, double gradientNorm, size_t batchSize)
+{
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mLoss.push_back(float(loss));
+        mGradientNorm.push_back(float(gradientNorm));
+    }
+    mSamplesSeen += batchSize;
+    return mStopRequested.load();
+}
+
+void Model::SetState(State state, std::string message)
+{
+    {
+        std::lock_guard<std::mutex> lock(mMutex);
+        mMessage = std::move(message);
+    }
+    std::cout << mMessage << std::endl;
+    mState = state;
+}
+
+void Model::Run()
+{
+    try
+    {
+        SetState(State::Loading, "Loading MNIST from " + mDataPath + " ...");
+
+        arma::mat trainLabels, trainData, testLabels, testData;
+        std::string error;
+        if (!MNISTReader::Load(mDataPath + "/training/train-labels.idx1-ubyte",
+                               mDataPath + "/training/train-images.idx3-ubyte",
+                               trainLabels, trainData, error) ||
+            !MNISTReader::Load(mDataPath + "/testing/t10k-labels.idx1-ubyte",
+                               mDataPath + "/testing/t10k-images.idx3-ubyte",
+                               testLabels, testData, error))
         {
-
-            double value = data[r][c];
-            img_data(r * cols + c) = value;
+            SetState(State::Failed, "Failed to load MNIST: " + error);
+            return;
         }
+        if (trainData.n_rows != size_t(N * N) || testData.n_rows != size_t(N * N))
+        {
+            SetState(State::Failed, "Unexpected MNIST image size (expected 28x28).");
+            return;
+        }
+
+        // LeNet-5 like architecture:
+        // 28x28x1 --- conv (6 filters 5x5, stride 1) ---> 24x24x6 --- LeakyReLU
+        //         --- max pooling (2x2, stride 2) ------> 12x12x6
+        //         --- conv (16 filters 5x5, stride 1) --> 8x8x16  --- LeakyReLU
+        //         --- max pooling (2x2, stride 2) ------> 4x4x16
+        //         --- dense ----------------------------> 10      --- LogSoftMax
+        auto& ffn = mNetwork->ffn;
+        ffn.Add<mlpack::Convolution>(6, 5, 5, 1, 1, 0, 0);
+        ffn.Add<mlpack::LeakyReLU>();
+        ffn.Add<mlpack::MaxPooling>(2, 2, 2, 2, true);
+        ffn.Add<mlpack::Convolution>(16, 5, 5, 1, 1, 0, 0);
+        ffn.Add<mlpack::LeakyReLU>();
+        ffn.Add<mlpack::MaxPooling>(2, 2, 2, 2, true);
+        ffn.Add<mlpack::Linear>(NUM_CLASSES);
+        ffn.Add<mlpack::LogSoftMax>();
+        ffn.InputDimensions() = { size_t(N), size_t(N) };
+
+        if (mShutdownRequested)
+        {
+            SetState(State::Cancelled, "Cancelled.");
+            return;
+        }
+
+        mTotalSamples = MAX_ITERATIONS;
+        SetState(State::Training, "Training ...");
+
+        // Since ensmallen 3.10 SGD-like optimizers divide the step size by the
+        // batch size. Adam is invariant to gradient scale, so multiply it back
+        // to keep the effective learning rate at STEP_SIZE.
+        ens::Adam optimizer(
+            STEP_SIZE * BATCH_SIZE, // Step size of the optimizer.
+            BATCH_SIZE,     // Batch size.
+            0.9,            // Exponential decay rate for the first moment estimates.
+            0.999,          // Exponential decay rate for the weighted infinity norm estimates.
+            1e-8,           // Value used to initialise the mean squared gradient parameter.
+            MAX_ITERATIONS, // Max number of iterations (samples visited).
+            1e-6,           // Tolerance.
+            true            // Shuffle.
+        );
+
+        TrainingMonitor monitor(*this);
+        const double objective = ffn.Train(std::move(trainData), std::move(trainLabels), optimizer, monitor);
+
+        if (mShutdownRequested)
+        {
+            SetState(State::Cancelled, "Cancelled.");
+            return;
+        }
+        if (!std::isfinite(objective))
+        {
+            SetState(State::Failed, "Training diverged (objective is not finite).");
+            return;
+        }
+
+        SetState(State::Testing, mStopRequested ? "Training stopped early. Evaluating on the test set ..."
+                                                : "Evaluating on the test set ...");
+
+        size_t correct = 0;
+        for (size_t first = 0; first < testData.n_cols; first += TEST_CHUNK)
+        {
+            if (mShutdownRequested)
+            {
+                SetState(State::Cancelled, "Cancelled.");
+                return;
+            }
+            const size_t last = std::min(first + TEST_CHUNK, size_t(testData.n_cols)) - 1;
+            arma::mat output;
+            ffn.Predict(testData.cols(first, last), output);
+            const arma::urowvec predicted = arma::index_max(output, 0);
+            const arma::urowvec expected = arma::conv_to<arma::urowvec>::from(testLabels.cols(first, last));
+            correct += arma::accu(predicted == expected);
+        }
+
+        const double accuracy = double(correct) / double(testData.n_cols);
+        {
+            std::lock_guard<std::mutex> lock(mMutex);
+            mTestAccuracy = accuracy;
+        }
+        char text[128];
+        std::snprintf(text, sizeof(text), "Ready. Test accuracy: %.2f%% (%zu / %zu).",
+                      accuracy * 100.0, correct, size_t(testData.n_cols));
+        SetState(State::Ready, text);
     }
-    data_.col(0) = img_data;
-    //mNeuralNetwork.Evaluate()
-    arma::mat res;
-    mNeuralNetwork.Predict(data_, res);
-
-    arma::mat prediction = arma::zeros<arma::mat>(1, res.n_cols);
-
-    for (size_t i = 0; i < res.n_cols; ++i)
+    catch (const std::exception& e)
     {
-        // we add 1 to the max index, so that it matches the actual test labels.
-        prediction(i) = arma::as_scalar(arma::find(
-            arma::max(res.col(i)) == res.col(i), 1)) + 1;
+        SetState(State::Failed, std::string("Error: ") + e.what());
     }
+}
 
-    float r = prediction(0);
+Model::Prediction Model::Predict(const Image& drawing)
+{
+    Prediction prediction;
+    if (!CanPredict() || !NormalizeLikeMNIST(drawing, prediction.input))
+        return prediction;
 
-    return r - 1.f;
+    // Same layout as MNISTReader: row-major pixels in one column.
+    arma::mat input(N * N, 1);
+    for (int r = 0; r < N; ++r)
+        for (int c = 0; c < N; ++c)
+            input(r * N + c, 0) = prediction.input[r][c];
+
+    arma::mat output;
+    mNetwork->ffn.Predict(input, output);
+
+    prediction.digit = int(output.col(0).index_max());
+    for (int i = 0; i < NUM_CLASSES; ++i)
+        prediction.probabilities[i] = float(std::exp(output(i, 0)));
+    return prediction;
 }

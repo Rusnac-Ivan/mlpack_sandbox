@@ -1,425 +1,346 @@
 #include "View.h"
+
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+
 #include <imgui.h>
-#include <backends/imgui_impl_opengl3.h>
 #include <backends/imgui_impl_glfw.h>
+#include <backends/imgui_impl_opengl3.h>
 #include <implot.h>
 
-static View* thiz = nullptr;
+namespace
+{
+    constexpr int N = Model::IMAGE_SIZE;
 
-//glfw callbacks
-static void glfwErrorCallback(int error, const char* description)
-{
-	fprintf(stderr, "Glfw Error %d: %s\n", error, description);
-}
-static void keyCallback(GLFWwindow* window, int key, int scancode, int action, int mods)
-{
-	if (thiz)
-	{
-		if (action == GLFW_PRESS)
-			thiz->OnKeyPress(key);
-		if (action == GLFW_REPEAT)
-			thiz->OnKeyRepeat(key);
-		if (action == GLFW_RELEASE)
-			thiz->OnKeyRelease(key);
-	}
-}
-static void mouseMoveCallback(GLFWwindow* window, double xpos, double ypos)
-{
-	if (thiz)
-	{
-		thiz->OnMouseMove(xpos, ypos);
-	}
-}
-static void mouseButtonCallback(GLFWwindow* window, int button, int action, int mods)
-{
-	if (thiz)
-	{
-		double xpos, ypos;
-		glfwGetCursorPos(window, &xpos, &ypos);
+    // Brush profile in canvas cells: fully painted inside BRUSH_INNER, fading to 0 at BRUSH_OUTER.
+    constexpr double BRUSH_INNER = 1.0;
+    constexpr double BRUSH_OUTER = 2.0;
 
-		if (action == GLFW_PRESS)
-		{
-			if (button == GLFW_MOUSE_BUTTON_LEFT)
-			{
-				thiz->OnMouseLeftDown(xpos, ypos);
-			}
-			else if (button == GLFW_MOUSE_BUTTON_RIGHT)
-			{
-				thiz->OnMouseRightDown(xpos, ypos);
-			}
-			else if (button == GLFW_MOUSE_BUTTON_MIDDLE)
-			{
-				thiz->OnMouseMiddleDown(xpos, ypos);
-			}
-		}
-		else if (action == GLFW_RELEASE)
-		{
-			if (button == GLFW_MOUSE_BUTTON_LEFT)
-			{
-				thiz->OnMouseLeftUp(xpos, ypos);
-			}
-			else if (button == GLFW_MOUSE_BUTTON_RIGHT)
-			{
-				thiz->OnMouseRightUp(xpos, ypos);
-			}
-			else if (button == GLFW_MOUSE_BUTTON_MIDDLE)
-			{
-				thiz->OnMouseMiddleUp(xpos, ypos);
-			}
-		}
-	}
-}
-static void mouseScrollCallback(GLFWwindow* window, double xoffset, double yoffset)
-{
-	if(thiz)
-		thiz->OnMouseWhell(yoffset);
-}
-static void framebufferSizeCallback(GLFWwindow* window, int width, int height)
-{
-	if(thiz)
-		thiz->OnResize(width, height);
+    bool gGlfwInitialized = false;
+
+    void GlfwErrorCallback(int error, const char* description)
+    {
+        std::fprintf(stderr, "GLFW error %d: %s\n", error, description);
+    }
+
+    const char* StateName(Model::State state)
+    {
+        switch (state)
+        {
+        case Model::State::Idle:      return "Idle";
+        case Model::State::Loading:   return "Loading data";
+        case Model::State::Training:  return "Training";
+        case Model::State::Testing:   return "Testing";
+        case Model::State::Ready:     return "Ready";
+        case Model::State::Failed:    return "Failed";
+        case Model::State::Cancelled: return "Cancelled";
+        }
+        return "?";
+    }
 }
 
-
-View::View() {}
-View::~View() {}
-
-void View::Create(unsigned int width, unsigned int height, const char* title)
+View::~View()
 {
-	thiz = this;
+    Destroy();
+}
 
-	glfwSetErrorCallback(glfwErrorCallback);
+bool View::Create(unsigned int width, unsigned int height, const char* title)
+{
+    glfwSetErrorCallback(GlfwErrorCallback);
+    if (!glfwInit())
+    {
+        std::fprintf(stderr, "Failed to initialize GLFW!\n");
+        return false;
+    }
+    gGlfwInitialized = true;
 
-	mWidth = width;
-	mHeight = height;
+    const char* glslVersion = "#version 330";
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
+    glfwWindowHint(GLFW_SAMPLES, 4);
 
-	if (!glfwInit())
-	{
-		fprintf(stderr, "Failed to initialize GLFW library!\n");
-		return;
-	}
+    mWindow = glfwCreateWindow(int(width), int(height), title, nullptr, nullptr);
+    if (mWindow == nullptr)
+    {
+        std::fprintf(stderr, "Failed to create GLFW window!\n");
+        Destroy();
+        return false;
+    }
 
-	const char* glsl_version = "#version 330";
-	glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
-	glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
-	glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-	glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT, GL_TRUE);
-	glfwWindowHint(GLFW_SAMPLES, 4);
+    glfwMakeContextCurrent(mWindow);
+    glfwSwapInterval(1);
 
+    if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)))
+    {
+        std::fprintf(stderr, "Failed to initialize OpenGL loader!\n");
+        Destroy();
+        return false;
+    }
+    glEnable(GL_MULTISAMPLE);
 
-	mGLFWWindow = glfwCreateWindow(mWidth, mHeight, title, nullptr, nullptr);
+    // Dear ImGui + ImPlot. The GLFW backend installs its own input callbacks.
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImPlot::CreateContext();
+    mImGuiInitialized = true;
 
-	if (mGLFWWindow == nullptr)
-	{
-		fprintf(stderr, "Failed to create GLFW window!\n");
-		return;
-	}
+    ImGui::StyleColorsDark();
+    ImGuiStyle& style = ImGui::GetStyle();
+    style.FrameRounding = 0.f;
+    style.FramePadding = ImVec2(4.f, 3.f);
+    style.FrameBorderSize = 1.f;
+    style.WindowBorderSize = 1.f;
+    style.GrabRounding = 20.f;
+    style.GrabMinSize = 18.f;
+    style.WindowRounding = 0.f;
+    style.WindowPadding = ImVec2(6.f, 6.f);
+    style.ItemInnerSpacing = ImVec2(4.f, 4.f);
 
-	glfwMakeContextCurrent(mGLFWWindow);
-	glfwSwapInterval(1);
+    if (!ImGui_ImplGlfw_InitForOpenGL(mWindow, true) || !ImGui_ImplOpenGL3_Init(glslVersion))
+    {
+        std::fprintf(stderr, "Failed to initialize the Dear ImGui backends!\n");
+        Destroy();
+        return false;
+    }
 
-	if (gladLoadGL() == NULL)
-	{
-		fprintf(stderr, "Failed to initialize OpenGL loader!\n");
-		return;
-	}
-
-	glEnable(GL_MULTISAMPLE);
-
-	// Setup Dear ImGui context
-	IMGUI_CHECKVERSION();
-	ImGui::CreateContext();
-	ImGuiIO& io = ImGui::GetIO(); (void)io;
-
-	// Setup Dear ImGui style
-	ImGui::StyleColorsDark();
-
-	// Setup Platform/Renderer backends
-	ImGui_ImplGlfw_InitForOpenGL(thiz->mGLFWWindow, true);
-	ImGui_ImplOpenGL3_Init(glsl_version);
-
-	ImPlotContext* implot_ctx = ImPlot::CreateContext();
-	if (implot_ctx == nullptr)
-	{
-		fprintf(stderr, "Failed to initialize ImPlot!\n");
-		return;
-	}
-	ImPlot::SetCurrentContext(implot_ctx);
-
-
-	if (glfwRawMouseMotionSupported())
-		glfwSetInputMode(mGLFWWindow, GLFW_RAW_MOUSE_MOTION, GLFW_TRUE);
-
-	glfwSetKeyCallback(mGLFWWindow, keyCallback);
-	glfwSetCursorPosCallback(mGLFWWindow, mouseMoveCallback);
-	glfwSetMouseButtonCallback(mGLFWWindow, mouseButtonCallback);
-	glfwSetScrollCallback(mGLFWWindow, mouseScrollCallback);
-	glfwSetFramebufferSizeCallback(mGLFWWindow, framebufferSizeCallback);
-
-
-	ImGuiStyle& style = ImGui::GetStyle();
-
-	style.FrameRounding = 0.f;
-	style.FramePadding = ImVec2(2.f, 2.f);
-	style.FrameBorderSize = 1.f;
-	style.WindowBorderSize = 1.f;
-	style.GrabRounding = 20.f;
-	style.GrabMinSize = 18.f;
-	style.WindowRounding = 0.f;
-	style.DisplayWindowPadding = ImVec2(2.f, 2.f);
-	style.WindowPadding = ImVec2(2.f, 2.f);
-	style.ItemInnerSpacing = ImVec2(4.f, 4.f);
-
+    glClearColor(0.45f, 0.55f, 0.60f, 1.00f);
+    return true;
 }
 
 void View::Destroy()
 {
-	if (mGLFWWindow != nullptr)
-	{
-		glfwDestroyWindow(mGLFWWindow);
-		glfwTerminate();
-	}
-
-	mThread.join();
+    if (mImGuiInitialized)
+    {
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplGlfw_Shutdown();
+        ImPlot::DestroyContext();
+        ImGui::DestroyContext();
+        mImGuiInitialized = false;
+    }
+    if (mWindow != nullptr)
+    {
+        glfwDestroyWindow(mWindow);
+        mWindow = nullptr;
+    }
+    if (gGlfwInitialized)
+    {
+        glfwTerminate();
+        gGlfwInitialized = false;
+    }
 }
 
-void View::OnInitialize(Model* model)
+void View::OnUpdate(Model& model)
 {
-	mModel = model;
-	//std::thread thread;
+    glfwPollEvents();
+    if (glfwGetWindowAttrib(mWindow, GLFW_ICONIFIED) != 0)
+    {
+        ImGui_ImplGlfw_Sleep(10);
+        return;
+    }
 
-	mThread = std::thread(&Model::Train, mModel);
-	
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
 
-	//mModel->Train();
+    model.CopyNewHistory(mLoss, mGradientNorm);
+    const Model::Status status = model.GetStatus();
 
-	glViewport(0, 0, mWidth, mHeight);
-	glClearColor(0.45f, 0.55f, 0.60f, 1.00f);
+    DrawTrainingWindow(model, status);
+    DrawDigitWindow(model, status);
+
+    if (mShowDemoWindows)
+    {
+        ImGui::ShowDemoWindow(&mShowDemoWindows);
+        ImPlot::ShowDemoWindow(&mShowDemoWindows);
+    }
+
+    ImGui::Render();
+    int fbWidth = 0, fbHeight = 0;
+    glfwGetFramebufferSize(mWindow, &fbWidth, &fbHeight);
+    glViewport(0, 0, fbWidth, fbHeight);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+
+    glfwSwapBuffers(mWindow);
 }
 
-void View::OnUpdate()
+void View::DrawTrainingWindow(Model& model, const Model::Status& status)
 {
-	glfwPollEvents();
+    ImGui::SetNextWindowPos(ImVec2(10.f, 10.f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(620.f, 700.f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Training"))
+    {
+        ImGui::Text("State: %s", StateName(status.state));
+        ImGui::TextWrapped("%s", status.message.c_str());
 
-	glClear(GL_COLOR_BUFFER_BIT);
+        const float fraction = status.totalSamples > 0
+            ? std::min(1.f, float(status.samplesSeen) / float(status.totalSamples)) : 0.f;
+        char overlay[64];
+        std::snprintf(overlay, sizeof(overlay), "%zu / %zu samples", status.samplesSeen, status.totalSamples);
+        ImGui::ProgressBar(fraction, ImVec2(-160.f, 0.f), overlay);
+        ImGui::SameLine();
+        ImGui::BeginDisabled(status.state != Model::State::Training);
+        if (ImGui::Button("Stop training", ImVec2(-1.f, 0.f)))
+            model.StopTraining();
+        ImGui::EndDisabled();
 
-	// Start the Dear ImGui frame
-	ImGui_ImplOpenGL3_NewFrame();
-	ImGui_ImplGlfw_NewFrame();
-	ImGui::NewFrame();
+        if (status.testAccuracy >= 0.0)
+            ImGui::Text("Test accuracy: %.2f%%", status.testAccuracy * 100.0);
+        ImGui::Checkbox("Show ImGui / ImPlot demo windows", &mShowDemoWindows);
 
-	//static bool show_demo_window = true;
-	ImGui::ShowDemoWindow();
+        const float plotHeight = std::max(120.f, (ImGui::GetContentRegionAvail().y - ImGui::GetStyle().ItemSpacing.y) / 2.f);
+        const ImPlotAxisFlags axisFlags = ImPlotAxisFlags_AutoFit;
 
-	ImPlot::ShowDemoWindow();
-
-
-	/*ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(5.f, 5.f));
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 10.f);
-	ImGui::Begin("Gradient");
-	{
-		ImVec2 p0 = ImGui::GetWindowPos();
-		ImVec2 p1 = ImVec2(p0.x + ImGui::GetWindowSize().x, p0.y + ImGui::GetWindowSize().y);
-		ImU32 col_a = ImGui::GetColorU32(IM_COL32(0, 0, 0, 255));
-		ImU32 col_b = ImGui::GetColorU32(IM_COL32(255, 255, 255, 255));
-
-		ImDrawList* draw_list = ImGui::GetWindowDrawList(); //ImGui::GetBackgroundDrawList();
-		draw_list->AddRectFilledMultiColor(p0, p1, col_a, col_a, col_b, col_b);
-
-	}
-	ImGui::End();
-	ImGui::PopStyleVar(2);*/
-	
-
-
-
-	ImGui::SetNextWindowSize(ImVec2(500.f, 400.f), ImGuiCond_FirstUseEver);
-	ImGui::Begin("Data", nullptr);
-	{
-		//ImGui::PlotLines("value", )
-		std::vector<float>& values = mModel->GetValues();
-		std::vector<float>& gradients = mModel->GetGradients();
-
-		
-		
-		static ImPlotAxisFlags flags = ImPlotAxisFlags_AutoFit;
-		
-		if (ImPlot::BeginPlot("##values", NULL, NULL, ImVec2(-1, 500.f), 0, flags, flags)) 
-		{
-			
-			ImPlot::PlotLine("val", values.data(), values.size());
-			ImPlot::PlotLine("grad", gradients.data(), gradients.size());
-			
-			ImPlot::EndPlot();
-		}
-	}
-	ImGui::End();
-
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.f, 0.f));
-	if (ImGui::Begin("##draw", NULL, ImGuiWindowFlags_NoTitleBar))
-	{
-		//ImGui::Image((ImTextureID)mCanvas.GetGLTexID(), ImVec2(100.f, 100.f));
-		static float values1[28][28] = {};
-		
-
-		static float scale_min = 0;
-		static float scale_max = 6.3f;
-
-		static ImPlotColormap map = ImPlotColormap_Viridis;
-		static ImPlotAxisFlags axes_flags = ImPlotAxisFlags_Lock | ImPlotAxisFlags_NoDecorations;
-		ImPlot::PushStyleVar(ImPlotStyleVar_PlotPadding, ImVec2(0.f, 0.f));
-		float size = 800.f;
-		ImVec2 tab_size = ImVec2(size, size);
-		ImVec2 left_top = ImGui::GetCursorPos();
-		left_top.x = ImGui::GetWindowPos().x;
-		left_top.y = ImGui::GetWindowPos().y;
-		const int16_t rows = 28, cols = 28;
-		float cell_size = size / cols;
-		if (ImPlot::BeginPlot("##Heatmap1", NULL, NULL, tab_size, ImPlotFlags_CanvasOnly, axes_flags, axes_flags))
-		{
-			
-			ImPlot::PushColormap(map);
-			//ImVec2 left_top = ImVec2(ImGui::GetCursorPos().x + ImGui::GetWindowPos().x, ImGui::GetCursorPos().y + ImGui::GetWindowPos().y);
-			ImPlot::PlotHeatmap("heat", values1[0], rows, cols);
-			
-
-			ImVec4 colf_y = ImVec4(0.8f, 0.8f, 0.f, 1.f);
-			const ImU32 col_unreaded = ImColor(colf_y);
-
-			double xpos, ypos;
-			glfwGetCursorPos(mGLFWWindow, &xpos, &ypos);
-			int state = glfwGetMouseButton(mGLFWWindow, GLFW_MOUSE_BUTTON_LEFT);
-			const float R = 40.f;
-			if (state == GLFW_PRESS && ImGui::IsItemHovered())
-			{				
-				for (int i = 0; i < 28; i++)
-				{
-					for (int j = 0; j < 28; j++)
-					{
-						ImVec4 colf_y = ImVec4(0.f, 1.f, 0.f, 0.5f);
-						const ImU32 col_unreaded = ImColor(colf_y);
-						ImVec2 cell_point;
-						cell_point.x = left_top.x + j * cell_size + cell_size / 2.f;
-						cell_point.y = left_top.y + i * cell_size + cell_size / 2.f;
-
-						float d_x = xpos - cell_point.x;
-						float d_y = ypos - cell_point.y;
-
-						float radius = std::sqrt(d_x * d_x + d_y * d_y);
-						radius = radius / (R + 10.f);
-
-						float new_val;
-						if (radius >= 0.f)
-							new_val = 1.f / (1.f + std::pow(M_E, 7.f * (radius - 0.5f)));
-						else
-							new_val = 0.f;
-
-						if (new_val > 1.f)
-							new_val = 1.f;
-
-						if (radius > 0.f && new_val <= 1 && values1[i][j] < new_val)
-						{
-							values1[i][j] = new_val;
-						}
-							
-						if (radius > 1.f)
-						{
-							int a = 0;
-						}
-					}
-				}
-			}
-
-
-
-
-			ImVec2 general_pos = ImVec2(xpos, ypos); // ImGui::GetCursorScreenPos();
-
-			ImDrawList* draw_list = ImGui::GetWindowDrawList();
-			draw_list->AddCircleFilled(general_pos, R, col_unreaded);
-
-			//draw_list->AddCircleFilled(left_top, 20.f, col_unreaded);
-
-			ImPlot::EndPlot();
-		}
-		ImPlot::PopStyleVar();
-
-		if (ImGui::Button("Clear", ImVec2(80.f, 20.f)))
-		{
-			for (int i = 0; i < 28; i++)
-			{
-				for (int j = 0; j < 28; j++)
-				{
-					values1[i][j] = 0.f;
-				}
-			}
-		}
-		ImGui::SameLine();
-		static double val = -1;
-		if (ImGui::Button("Eval", ImVec2(80.f, 20.f)))
-		{
-			val = mModel->Predict(values1);
-		}
-		ImGui::Text(std::to_string(val).c_str());
-
-	}
-	ImGui::End();
-	ImGui::PopStyleVar();
-
-
-
-
-	// Rendering
-	ImGui::Render();
-	ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-
-	glfwSwapBuffers(mGLFWWindow);
+        if (ImPlot::BeginPlot("Loss", ImVec2(-1.f, plotHeight)))
+        {
+            ImPlot::SetupAxes("batch", "NLL loss", axisFlags, axisFlags);
+            ImPlot::PlotLine("loss", mLoss.data(), int(mLoss.size()));
+            ImPlot::EndPlot();
+        }
+        if (ImPlot::BeginPlot("Gradient norm", ImVec2(-1.f, plotHeight)))
+        {
+            ImPlot::SetupAxes("batch", "||gradient||", axisFlags, axisFlags);
+            ImPlot::PlotLine("gradient norm", mGradientNorm.data(), int(mGradientNorm.size()));
+            ImPlot::EndPlot();
+        }
+    }
+    ImGui::End();
 }
 
-void View::OnFinalize()
+void View::Paint(double cx, double cy, bool erase)
 {
-
+    for (int r = 0; r < N; ++r)
+        for (int c = 0; c < N; ++c)
+        {
+            const double d = std::hypot(c + 0.5 - cx, r + 0.5 - cy);
+            const float v = float(std::clamp((BRUSH_OUTER - d) / (BRUSH_OUTER - BRUSH_INNER), 0.0, 1.0));
+            float& cell = mCanvas[r][c];
+            cell = erase ? std::min(cell, 1.f - v) : std::max(cell, v);
+        }
+    mCanvasDirty = true;
 }
 
-void View::OnMouseLeftDown(double x, double y)
+void View::PaintStroke(double fromX, double fromY, double toX, double toY, bool erase)
 {
-}
-void View::OnMouseLeftUp(double x, double y)
-{
-}
-void View::OnMouseRightDown(double x, double y)
-{
-}
-void View::OnMouseRightUp(double x, double y)
-{
-}
-void View::OnMouseMiddleDown(double x, double y)
-{
-}
-void View::OnMouseMiddleUp(double x, double y)
-{
-}
-void View::OnMouseMove(double x, double y)
-{
-
-}
-void View::OnMouseWhell(double offset)
-{
+    // Interpolate so fast mouse movement still produces a continuous line.
+    const double distance = std::hypot(toX - fromX, toY - fromY);
+    const int steps = std::max(1, int(std::ceil(distance / 0.25)));
+    for (int i = 1; i <= steps; ++i)
+    {
+        const double t = double(i) / steps;
+        Paint(fromX + (toX - fromX) * t, fromY + (toY - fromY) * t, erase);
+    }
 }
 
-void View::OnKeyPress(int key)
+void View::DrawDigitWindow(Model& model, const Model::Status& status)
 {
-}
-void View::OnKeyRepeat(int key)
-{
-}
-void View::OnKeyRelease(int key)
-{
-}
+    ImGui::SetNextWindowPos(ImVec2(640.f, 10.f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(630.f, 700.f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Digit"))
+    {
+        ImGui::TextUnformatted("Draw a digit: left mouse paints, right mouse erases.");
 
-void View::OnResize(int width, int height)
-{
-	glViewport(0, 0, mWidth, mHeight);
-}
+        const float bottomHeight = 200.f;
+        const ImVec2 avail = ImGui::GetContentRegionAvail();
+        const float side = std::max(100.f, std::min(avail.x, avail.y - bottomHeight));
+        const ImPlotAxisFlags canvasAxes = ImPlotAxisFlags_Lock | ImPlotAxisFlags_NoDecorations;
 
+        ImPlot::PushStyleVar(ImPlotStyleVar_PlotPadding, ImVec2(0.f, 0.f));
+        if (ImPlot::BeginPlot("##canvas", ImVec2(side, side), ImPlotFlags_CanvasOnly))
+        {
+            ImPlot::SetupAxes(nullptr, nullptr, canvasAxes, canvasAxes);
+            ImPlot::SetupAxesLimits(0.0, 1.0, 0.0, 1.0, ImPlotCond_Always);
+
+            ImPlot::PushColormap(ImPlotColormap_Viridis);
+            ImPlot::PlotHeatmap("##digit", &mCanvas[0][0], N, N, 0.0, 1.0, nullptr);
+            ImPlot::PopColormap();
+
+            const bool hovered = ImPlot::IsPlotHovered();
+            const bool paint = hovered && ImGui::IsMouseDown(ImGuiMouseButton_Left);
+            const bool erase = hovered && !paint && ImGui::IsMouseDown(ImGuiMouseButton_Right);
+            if (paint || erase)
+            {
+                // Plot coordinates are [0,1] with y up; canvas cells have row 0 at the top.
+                const ImPlotPoint mouse = ImPlot::GetPlotMousePos();
+                const double x = mouse.x * N, y = (1.0 - mouse.y) * N;
+                if (mStrokeActive)
+                    PaintStroke(mLastStrokeX, mLastStrokeY, x, y, erase);
+                else
+                    Paint(x, y, erase);
+                mLastStrokeX = x;
+                mLastStrokeY = y;
+                mStrokeActive = true;
+            }
+            else
+            {
+                mStrokeActive = false;
+            }
+
+            if (hovered)
+            {
+                const float radius = float(BRUSH_OUTER / N * ImPlot::GetPlotSize().x);
+                ImPlot::PushPlotClipRect();
+                ImPlot::GetPlotDrawList()->AddCircle(ImGui::GetMousePos(), radius, IM_COL32(255, 255, 0, 200), 0, 1.5f);
+                ImPlot::PopPlotClipRect();
+            }
+            ImPlot::EndPlot();
+        }
+        ImPlot::PopStyleVar();
+
+        if (ImGui::Button("Clear", ImVec2(80.f, 0.f)))
+        {
+            mCanvas = {};
+            mPrediction = {};
+            mCanvasDirty = false;
+            mStrokeActive = false;
+        }
+        ImGui::SameLine();
+
+        // Predict live whenever the drawing changes (and once the model becomes ready).
+        if (mCanvasDirty && model.CanPredict())
+        {
+            mPrediction = model.Predict(mCanvas);
+            mCanvasDirty = false;
+        }
+
+        if (!model.CanPredict())
+            ImGui::Text("Model not ready yet (%s).", StateName(status.state));
+        else if (mPrediction.digit < 0)
+            ImGui::TextUnformatted("Prediction: -");
+        else
+            ImGui::Text("Prediction: %d  (%.1f%%)", mPrediction.digit,
+                        mPrediction.probabilities[mPrediction.digit] * 100.f);
+
+        const float rowHeight = std::max(80.f, ImGui::GetContentRegionAvail().y);
+        if (ImPlot::BeginPlot("Probabilities", ImVec2(ImGui::GetContentRegionAvail().x - rowHeight - 8.f, rowHeight),
+                              ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect))
+        {
+            static const double ticks[Model::NUM_CLASSES] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+            static const char* labels[Model::NUM_CLASSES] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
+            ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_Lock, ImPlotAxisFlags_Lock);
+            ImPlot::SetupAxesLimits(-0.5, 9.5, 0.0, 1.0, ImPlotCond_Always);
+            ImPlot::SetupAxisTicks(ImAxis_X1, ticks, Model::NUM_CLASSES, labels);
+            ImPlot::PlotBars("p", mPrediction.probabilities.data(), Model::NUM_CLASSES, 0.7);
+            ImPlot::EndPlot();
+        }
+        ImGui::SameLine();
+        // What the network actually sees after centering/scaling.
+        ImPlot::PushStyleVar(ImPlotStyleVar_PlotPadding, ImVec2(0.f, 0.f));
+        if (ImPlot::BeginPlot("##input", ImVec2(rowHeight, rowHeight), ImPlotFlags_CanvasOnly | ImPlotFlags_NoInputs))
+        {
+            ImPlot::SetupAxes(nullptr, nullptr, canvasAxes, canvasAxes);
+            ImPlot::SetupAxesLimits(0.0, 1.0, 0.0, 1.0, ImPlotCond_Always);
+            ImPlot::PushColormap(ImPlotColormap_Viridis);
+            ImPlot::PlotHeatmap("##network_input", &mPrediction.input[0][0], N, N, 0.0, 1.0, nullptr);
+            ImPlot::PopColormap();
+            ImPlot::EndPlot();
+        }
+        ImPlot::PopStyleVar();
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Network input (centered and scaled like MNIST)");
+    }
+    ImGui::End();
+}

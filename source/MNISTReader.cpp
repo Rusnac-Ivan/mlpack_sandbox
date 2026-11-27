@@ -1,134 +1,96 @@
 #include "MNISTReader.h"
 
+#include <cstdint>
 #include <fstream>
+#include <vector>
 
-MNISTReader::MNISTReader(){}
-MNISTReader::~MNISTReader(){}
-
-int32_t MNISTReader::ReverseInt(int32_t i)
+namespace
 {
-	uint8_t ch1, ch2, ch3, ch4;
-	
-    ch1 = i;
-    ch2 = (i >> 8);
-    ch3 = (i >> 16);
-    ch4 = (i >> 24);
-	
-	int32_t res = 0;
-	res += static_cast<int32_t>(ch1) << 24;
-	res += static_cast<int32_t>(ch2) << 16;
-	res += static_cast<int32_t>(ch3) << 8;
-	res += static_cast<int32_t>(ch4);
-	
-    return res;
+    constexpr uint32_t LABELS_MAGIC = 0x00000801; // 2049
+    constexpr uint32_t IMAGES_MAGIC = 0x00000803; // 2051
+
+    // IDX headers are stored as big-endian 32-bit integers.
+    bool ReadBigEndianU32(std::ifstream& in, uint32_t& value)
+    {
+        unsigned char bytes[4];
+        if (!in.read(reinterpret_cast<char*>(bytes), sizeof(bytes)))
+            return false;
+        value = (uint32_t(bytes[0]) << 24) | (uint32_t(bytes[1]) << 16) |
+                (uint32_t(bytes[2]) << 8) | uint32_t(bytes[3]);
+        return true;
+    }
 }
 
-void MNISTReader::Load(const char* labels_file_name, const char* data_file_name, arma::mat& labels, arma::mat& data)
+bool MNISTReader::Load(const std::string& labelsFileName,
+                       const std::string& imagesFileName,
+                       arma::mat& labels,
+                       arma::mat& data,
+                       std::string& error)
 {
-	std::ifstream in_labels_file;
-	std::ifstream in_data_file;
-	
-	in_labels_file.open(labels_file_name, std::ios_base::binary);
-	in_data_file.open(data_file_name, std::ios_base::binary);
-	
-	if(!in_labels_file.is_open())
-	{
-		std::cout << "ERROR: Could not open input labels file!\n";
-        return;
-	}
-	if(!in_data_file.is_open())
-	{
-		std::cout << "ERROR: Could not open input data file!\n";
-        return;
-	}
-	
-	int32_t magic_number_labels = 0;
-	int32_t number_of_items = 0;
-	
-	in_labels_file.read(reinterpret_cast<char*>(&magic_number_labels), sizeof(magic_number_labels));
-	magic_number_labels = ReverseInt(magic_number_labels);
-	
-	in_labels_file.read(reinterpret_cast<char*>(&number_of_items), sizeof(number_of_items));
-	number_of_items = ReverseInt(number_of_items);
-	
-	
-	int32_t magic_number_data = 0;
-    int32_t number_of_images = 0;
-    int32_t rows = 0;
-    int32_t cols = 0;
-    
-    in_data_file.read(reinterpret_cast<char*>(&magic_number_data), sizeof(magic_number_data));
-    magic_number_data = ReverseInt(magic_number_data);
-
-    in_data_file.read(reinterpret_cast<char*>(&number_of_images), sizeof(number_of_images));
-    number_of_images = ReverseInt(number_of_images);
-
-    in_data_file.read(reinterpret_cast<char*>(&rows), sizeof(rows));
-    rows = ReverseInt(rows);
-
-    in_data_file.read(reinterpret_cast<char*>(&cols), sizeof(cols));
-    cols = ReverseInt(cols);
-	
-	
-	if(number_of_items != number_of_images)
-	{
-		std::cout << "ERROR: Mismatch between images count and labels count!\n";
-		return;
-	}
-	
-	labels.resize(1, number_of_items);
-	data.resize(rows * cols, number_of_images);
-	
-	for (uint32_t i = 0; i < number_of_images; ++i)
+    std::ifstream labelsFile(labelsFileName, std::ios_base::binary);
+    if (!labelsFile)
     {
-		uint8_t label;
-		in_labels_file.read(reinterpret_cast<char*>(&label), sizeof(label));
-		
-		arma::colvec img_data(rows * cols);
-		
-        for (uint32_t r = 0; r < rows; ++r)
-        {
-            for (uint32_t c = 0; c < cols; ++c)
-            {
-                uint8_t val;
-                in_data_file.read(reinterpret_cast<char*>(&val), sizeof(val));
-
-				double value = static_cast<double>(val / 255.0);
-				img_data(r * cols + c) = value;
-            }
-        }
-		
-		labels(0, i) = static_cast<int>(label) + 1;
-		//data.row(i) = img_data;
-		data.col(i) = img_data;
-
-		/*for (int i = 0; i < img_data.size(); i++)
-		{
-			if (i % 28 == 0 && i != 0)
-			{
-				std::cout << std::endl;
-			}
-			float val = static_cast<float>(img_data[i]);
-			if (val == 0.0)
-			{
-				printf("  ");
-			}
-			else
-			{
-				printf("##");
-			}
-
-		}
-		std::cout << std::endl;*/
+        error = "Could not open labels file: " + labelsFileName;
+        return false;
     }
-	
-	/*for (unsigned int i = 0; i < labels.size(); i++)
-	{
-		printf("%f\n", labels(0, i));
-	}*/
+    std::ifstream imagesFile(imagesFileName, std::ios_base::binary);
+    if (!imagesFile)
+    {
+        error = "Could not open images file: " + imagesFileName;
+        return false;
+    }
 
-	
-	
-	in_labels_file.close();
-	in_data_file.close();
+    uint32_t labelsMagic = 0, labelsCount = 0;
+    if (!ReadBigEndianU32(labelsFile, labelsMagic) || !ReadBigEndianU32(labelsFile, labelsCount) ||
+        labelsMagic != LABELS_MAGIC)
+    {
+        error = "Not a valid MNIST labels file: " + labelsFileName;
+        return false;
+    }
+
+    uint32_t imagesMagic = 0, imagesCount = 0, rows = 0, cols = 0;
+    if (!ReadBigEndianU32(imagesFile, imagesMagic) || !ReadBigEndianU32(imagesFile, imagesCount) ||
+        !ReadBigEndianU32(imagesFile, rows) || !ReadBigEndianU32(imagesFile, cols) ||
+        imagesMagic != IMAGES_MAGIC || rows == 0 || cols == 0)
+    {
+        error = "Not a valid MNIST images file: " + imagesFileName;
+        return false;
+    }
+
+    if (labelsCount != imagesCount)
+    {
+        error = "Mismatch between image count (" + std::to_string(imagesCount) +
+                ") and label count (" + std::to_string(labelsCount) + ")";
+        return false;
+    }
+
+    const size_t pixels = size_t(rows) * cols;
+
+    std::vector<unsigned char> labelBytes(labelsCount);
+    std::vector<unsigned char> imageBytes(pixels * imagesCount);
+    if (!labelsFile.read(reinterpret_cast<char*>(labelBytes.data()), labelBytes.size()) ||
+        !imagesFile.read(reinterpret_cast<char*>(imageBytes.data()), imageBytes.size()))
+    {
+        error = "MNIST files are truncated: " + labelsFileName + ", " + imagesFileName;
+        return false;
+    }
+
+    labels.set_size(1, labelsCount);
+    data.set_size(pixels, imagesCount);
+    for (size_t i = 0; i < labelsCount; ++i)
+    {
+        if (labelBytes[i] > 9)
+        {
+            error = "Invalid label " + std::to_string(labelBytes[i]) + " in " + labelsFileName;
+            return false;
+        }
+        labels(0, i) = labelBytes[i];
+
+        const unsigned char* image = imageBytes.data() + i * pixels;
+        double* column = data.colptr(i);
+        for (size_t p = 0; p < pixels; ++p)
+            column[p] = image[p] / 255.0;
+    }
+
+    return true;
 }
