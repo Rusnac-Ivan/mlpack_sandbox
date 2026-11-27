@@ -13,5 +13,5 @@ int main(int argc, char* argv[])
     const std::string dataPath = argc > 1 ? argv[1] : MLPACK_SANDBOX_MNIST_DATA_PATH;
 
     Application app(dataPath);
-    return app.Run(1280, 720, "mlpack sandbox - MNIST CNN");
+    return app.Run(1700, 960, "mlpack sandbox - MNIST CNN");
 }

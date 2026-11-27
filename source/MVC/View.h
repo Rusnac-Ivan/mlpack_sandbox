@@ -4,6 +4,7 @@
 #include <glad/glad.h>
 #include <GLFW/glfw3.h>
 
+#include <memory>
 #include <vector>
 
 #include "MVC/Model.h"
@@ -28,8 +29,31 @@ public:
     void OnUpdate(Model& model);
 
 private:
+    void PullModelData(const Model& model);
+
+    // Windows.
     void DrawTrainingWindow(Model& model, const Model::Status& status);
     void DrawDigitWindow(Model& model, const Model::Status& status);
+    void DrawNetworkWindow(const Model::Status& status);
+    void DrawEvaluationWindow(const Model::Status& status);
+    void DrawDataWindow(const Model::Status& status);
+
+    // Tabs / sections.
+    void DrawTrainingPlots();
+    void DrawFilters();
+    void DrawFeatureMaps();
+    void DrawParameterHistograms();
+    void DrawConfusionMatrix(const Model::Evaluation& evaluation);
+    void DrawClassAccuracy(const Model::Evaluation& evaluation);
+    void DrawMisclassified(const Model::Evaluation& evaluation);
+    void DrawConfidence(const Model::Evaluation& evaluation);
+    void DrawDatasetOverview(const Model::DatasetInfo& info);
+    void DrawEmbeddings(const Model::DatasetInfo& info);
+
+    //! Position/size a window as fractions of the display (first use, or after "Reset layout").
+    void PlaceWindow(float x0, float y0, float x1, float y1) const;
+
+    // Canvas painting.
     void PaintStroke(double fromX, double fromY, double toX, double toY, bool erase);
     void Paint(double cx, double cy, bool erase);
 
@@ -37,9 +61,23 @@ private:
     bool mImGuiInitialized = false;
     bool mShowDemoWindows = false;
 
-    // Local copies of the training history (filled incrementally from the Model).
-    std::vector<float> mLoss;
-    std::vector<float> mGradientNorm;
+    // Local copies of the data produced by the training thread.
+    Model::History mHistory;
+    std::vector<float> mSmoothedLoss;
+    std::vector<Model::AccuracyPoint> mAccuracy;
+    std::shared_ptr<const Model::NetworkSnapshot> mSnapshot;
+    std::shared_ptr<const Model::Evaluation> mEvaluation;
+    std::shared_ptr<const Model::DatasetInfo> mDatasetInfo;
+    std::vector<Model::EmbeddingFrame> mEmbeddings;
+
+    // Display options.
+    int mSmoothingWindow = 25;
+    bool mHideConfusionDiagonal = false;
+    bool mNormalizeClassCounts = false;
+    int mEmbeddingSource = 2;           //!< 0: raw pixels, 1: pool2 features, 2: logits.
+    bool mFollowTraining = true;        //!< Always show the newest embedding frame.
+    int mEmbeddingFrame = 0;
+    int mResetLayoutFrames = 0;         //!< > 0: force the default window layout.
 
     // Drawing canvas, in [0, 1], row 0 at the top.
     Model::Image mCanvas{};
