@@ -41,6 +41,7 @@ private:
     // Tabs / sections.
     void DrawTrainingPlots();
     void DrawGraph();
+    void DrawSequence();
     void DrawFilters();
     void DrawFeatureMaps();
     void DrawParameterHistograms();
@@ -77,6 +78,7 @@ private:
     int mGraphEdgesPerDigit = 4;        //!< Strongest incoming connections drawn per dense-layer node.
     float mGraphZoom = 1.f;             //!< Graph view: scale (>= 1) and offset in pixels.
     float mGraphPanX = 0.f, mGraphPanY = 0.f;
+    int mSequenceRow = -1;              //!< Sequence tab: hovered time step (image row), -1 if none.
     bool mHideConfusionDiagonal = false;
     bool mNormalizeClassCounts = false;
     int mEmbeddingSource = 2;           //!< 0: raw pixels, 1: pool2 features, 2: logits.

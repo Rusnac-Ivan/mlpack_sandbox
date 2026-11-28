@@ -10,8 +10,10 @@
 #include <thread>
 #include <vector>
 
+class NetworkBase;      // Type-erased network (Model.cpp).
+
 /*!
- * Owns the MNIST data and the CNN, and trains it on a background thread.
+ * Owns the MNIST data and the network, and trains it on a background thread.
  *
  * Threading contract:
  *  - StartTraining() spawns the worker; everything else is called from the UI
@@ -29,6 +31,13 @@ public:
 
     using Image = std::array<std::array<float, IMAGE_SIZE>, IMAGE_SIZE>;
 
+    //! Kind of network, chosen at startup. Each one has its own BuildArchitecture() in Model.cpp.
+    enum class NetworkType
+    {
+        FeedForward,    //!< mlpack::FFN: the whole image at once (CNN or MLP).
+        Recurrent,      //!< mlpack::RNN: the image is read one row per time step (LSTM).
+    };
+
     //! Shape of a layer's input or output: `maps` planes of width x height values.
     //! One-dimensional data (dense layers) is `maps` values of 1 x 1.
     struct Shape
@@ -45,7 +54,7 @@ public:
      */
     struct LayerInfo
     {
-        enum class Kind { Convolution, Pooling, Dense, Other };
+        enum class Kind { Convolution, Pooling, Dense, Recurrent, Other };
         Kind kind = Kind::Other;
         std::string type;               //!< mlpack class name, e.g. "Convolution", "LeakyReLU".
         std::string name;               //!< Short display name, e.g. "conv1", "pool2", "dense1".
@@ -54,6 +63,8 @@ public:
         //! Position of the layer's parameters in the network's parameter vector.
         //! Convolution: (kernelWidth x kernelHeight) kernels, kernel (out * input.maps + in), then biases.
         //! Dense: (output.Size() x input.Size()) column-major weights, then biases.
+        //! Recurrent (LSTM): 4 (output.Size() x input.Size()) input weight matrices (block input,
+        //! input/forget/output gates), the biases, then the recurrent and peephole weights.
         size_t weightOffset = 0, weightCount = 0;
         //! Layer whose output is shown for this layer: itself, or the last of the
         //! element-wise layers (activation functions) directly after it.
@@ -63,10 +74,14 @@ public:
     struct Architecture
     {
         std::vector<LayerInfo> layers;
-        std::vector<int> stages;        //!< Convolution, pooling and dense layers, in order.
+        std::vector<int> stages;        //!< Convolution, pooling, recurrent and dense layers, in order.
         int logitsLayer = -1;           //!< The last dense layer (one output per digit).
         int featureLayer = -1;          //!< The layer that feeds logitsLayer (used for the embeddings).
         std::string description;        //!< "conv1 6@24x24 -> pool1 6@12x12 -> ...".
+        //! Recurrent networks read the image one row per time step: `steps` rows of IMAGE_SIZE
+        //! pixels. Feed-forward networks see the whole image in a single step.
+        bool recurrent = false;
+        int steps = 1;
     };
 
     enum class State { Idle, Loading, Training, Testing, Ready, Failed, Cancelled };
@@ -170,10 +185,17 @@ public:
         Image input{};                                  //!< Centered/scaled image fed to the network.
         //! Output of every layer (index = Architecture::layers index). Maps are stored
         //! one after another, each row-major (LayerInfo::output gives the shape).
+        //! Recurrent networks: the output after the last time step.
         std::vector<std::vector<float>> activations;
+
+        //! Recurrent networks only (empty otherwise): the class probabilities after each
+        //! time step (image row), and every layer's output at each step, stored step after
+        //! step (stepActivations[layer][step * output.Size() + i]).
+        std::vector<std::array<float, NUM_CLASSES>> stepProbabilities;
+        std::vector<std::vector<float>> stepActivations;
     };
 
-    explicit Model(std::string mnistDataPath);
+    explicit Model(std::string mnistDataPath, NetworkType type = NetworkType::FeedForward);
     ~Model();
 
     Model(const Model&) = delete;
@@ -221,8 +243,7 @@ private:
     void MeasureEmbedding(size_t batch);
     void SetState(State state, std::string message);
 
-    struct Network;
-    std::unique_ptr<Network> mNetwork;
+    std::unique_ptr<NetworkBase> mNetwork;
 
     const std::string mDataPath;
     std::thread mThread;

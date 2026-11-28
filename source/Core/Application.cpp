@@ -1,7 +1,7 @@
 #include "Application.h"
 
-Application::Application(std::string mnistDataPath)
-    : mModel(std::move(mnistDataPath))
+Application::Application(std::string mnistDataPath, Model::NetworkType networkType)
+    : mModel(std::move(mnistDataPath), networkType)
 {
 }
 

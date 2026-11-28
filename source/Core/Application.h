@@ -9,7 +9,7 @@
 class Application
 {
 public:
-    explicit Application(std::string mnistDataPath);
+    Application(std::string mnistDataPath, Model::NetworkType networkType);
 
     Application(const Application&) = delete;
     Application& operator=(const Application&) = delete;

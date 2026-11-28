@@ -595,6 +595,11 @@ void View::DrawNetworkWindow(const Model::Status& status)
                 DrawGraph();
                 ImGui::EndTabItem();
             }
+            if (mArchitecture && mArchitecture->recurrent && ImGui::BeginTabItem("Sequence"))
+            {
+                DrawSequence();
+                ImGui::EndTabItem();
+            }
             if (ImGui::BeginTabItem("Filters"))
             {
                 DrawFilters();
@@ -704,7 +709,10 @@ namespace
      *  - convolution: L2 norm of the kernel, times the source map's relative activation;
      *  - pooling: 1-to-1, no weights;
      *  - dense: with activations, the exact contribution of the source map's values to the
-     *    target (sum of weight x input); otherwise the L2 norm of the connecting weights.
+     *    target (sum of weight x input); otherwise the L2 norm of the connecting weights;
+     *  - recurrent: the L2 norm of the input weights of all four gates (the gates are
+     *    non-linear, so there is no exact per-source contribution).
+     * The first stage's only source is the input image.
      */
     struct Connections
     {
@@ -725,7 +733,7 @@ namespace
             result.oneToOne = sources == targets;
             return result;
         }
-        if (!params || info.input.maps != sources)
+        if (!params || (info.input.maps != sources && sources != 1))
             return result;
         const std::vector<float>& w = params->weights;
         result.values.assign(size_t(targets) * sources, 0.f);
@@ -761,6 +769,26 @@ namespace
                         sum += withInput ? weight * (*input)[f] : weight * weight;
                     }
                     result.values[size_t(o) * sources + i] = withInput ? float(sum) : float(std::sqrt(sum));
+                }
+        }
+        else if (info.kind == Kind::Recurrent)
+        {
+            // Four (out x in) column-major input weight matrices: block input, input/forget/output gates.
+            const size_t in = size_t(info.input.Size()), out = size_t(targets), group = in / size_t(sources);
+            if (w.size() < 4 * in * out)
+                return Connections();
+            result.limited = true;
+            for (int o = 0; o < targets; ++o)
+                for (int i = 0; i < sources; ++i)
+                {
+                    double sum = 0.0;
+                    for (size_t gate = 0; gate < 4; ++gate)
+                        for (size_t k = 0; k < group; ++k)
+                        {
+                            const double weight = w[gate * in * out + (size_t(i) * group + k) * out + size_t(o)];
+                            sum += weight * weight;
+                        }
+                    result.values[size_t(o) * sources + i] = float(std::sqrt(sum));
                 }
         }
         result.maxAbs = std::max(1e-9f, MaxAbs(result.values.data(), result.values.size()));
@@ -801,7 +829,9 @@ void View::DrawGraph()
             "strength of the kernel connecting two maps; with a drawn digit it is also scaled by how "
             "active the source map is.\n\nEdges into a dense layer show how much each source adds to "
             "the target's value: blue pushes it up, red down. Only the strongest ones per node are "
-            "drawn; hover over a node to see all of its connections.\n\nMouse wheel: zoom, drag: pan, "
+            "drawn; hover over a node to see all of its connections.\n\nA recurrent layer (marked with a "
+            "loop) reads the image one row per time step and feeds its output back into itself; its edges "
+            "show the strength of its input weights.\n\nMouse wheel: zoom, drag: pan, "
             "double-click: reset the view.");
         ImGui::PopTextWrapPos();
         ImGui::EndTooltip();
@@ -1052,9 +1082,27 @@ void View::DrawGraph()
         draw->AddText(ImVec2(x - 0.5f * ImGui::CalcTextSize(shape.c_str()).x, y + lineHeight),
                       ImGui::GetColorU32(ImGuiCol_TextDisabled), shape.c_str());
     };
-    drawTitle(0.5f * (imageMin.x + imageMax.x), "input", std::to_string(N) + "x" + std::to_string(N));
+    drawTitle(0.5f * (imageMin.x + imageMax.x), "input",
+              arch.recurrent ? std::to_string(N) + " rows" : std::to_string(N) + "x" + std::to_string(N));
     for (const Column& column : columns)
-        drawTitle(column.x, arch.layers[column.layer].name, arch.layers[column.layer].output.ToString());
+    {
+        const Model::LayerInfo& info = arch.layers[column.layer];
+        drawTitle(column.x, info.name, info.output.ToString());
+        if (info.kind == Kind::Recurrent)
+        {
+            // A small circular arrow after the name: the output is fed back at the next step.
+            const float r = 0.3f * lineHeight;
+            const ImVec2 c(column.x + 0.5f * ImGui::CalcTextSize(info.name.c_str()).x + r + 5.f,
+                           top + height + 6.f + 0.5f * lineHeight);
+            const ImU32 color = ImGui::GetColorU32(ImGuiCol_Text);
+            const float a0 = -0.6f, a1 = 4.4f;
+            draw->PathArcTo(c, r, a0, a1, 16);
+            draw->PathStroke(color, 0, 1.5f);
+            const ImVec2 tip(c.x + r * std::cos(a1), c.y + r * std::sin(a1));
+            draw->AddTriangleFilled(ImVec2(tip.x - 3.f, tip.y - 2.5f), ImVec2(tip.x + 3.f, tip.y - 2.5f),
+                                    ImVec2(tip.x, tip.y + 2.5f), color);
+        }
+    }
     draw->PopClipRect();
 
     // --- Tooltip --------------------------------------------------------------------
@@ -1078,7 +1126,8 @@ void View::DrawGraph()
     if (isOutput)
         ImGui::Text("Digit %d (%s)", node, StageTitle(arch, column.layer).c_str());
     else
-        ImGui::Text("%s, %s %d", StageTitle(arch, column.layer).c_str(), info.output.MapSize() > 1 ? "map" : "neuron", node);
+        ImGui::Text("%s, %s %d", StageTitle(arch, column.layer).c_str(),
+                    info.output.MapSize() > 1 ? "map" : info.kind == Kind::Recurrent ? "unit" : "neuron", node);
 
     if (hasPrediction)
     {
@@ -1095,6 +1144,25 @@ void View::DrawGraph()
         }
         else
             ImGui::Text("Value: %.3f", out[node]);
+
+        // A recurrent unit's output after each image row.
+        const int size = info.output.Size();
+        if (info.kind == Kind::Recurrent && p.stepActivations.size() == arch.layers.size() &&
+            p.stepActivations[info.displayLayer].size() == size_t(arch.steps) * size)
+        {
+            std::vector<float> values(static_cast<size_t>(arch.steps));
+            for (int t = 0; t < arch.steps; ++t)
+                values[t] = p.stepActivations[info.displayLayer][size_t(t) * size + node];
+            ImGui::TextUnformatted("Output after each image row:");
+            if (ImPlot::BeginPlot("##unit_steps", ImVec2(ImGui::GetFontSize() * 16.f, ImGui::GetFontSize() * 6.f),
+                                  ImPlotFlags_NoLegend | ImPlotFlags_NoMenus | ImPlotFlags_NoInputs | ImPlotFlags_NoTitle))
+            {
+                ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_Lock, ImPlotAxisFlags_Lock);
+                ImPlot::SetupAxesLimits(1.0, double(arch.steps), -1.0, 1.0, ImPlotCond_Always);
+                ImPlot::PlotLine("##unit", values.data(), arch.steps, 1.0, 1.0);
+                ImPlot::EndPlot();
+            }
+        }
     }
 
     if (info.kind == Kind::Convolution && hasWeights)
@@ -1151,6 +1219,195 @@ void View::DrawGraph()
         }
     }
     ImGui::EndTooltip();
+}
+
+/*
+ * How a recurrent network reads the image: one row per time step, top to bottom.
+ * The image, the recurrent layer's output and the class probabilities are drawn
+ * side by side with one row per step, so each image row lines up with the state
+ * and the prediction right after the network has read it.
+ */
+void View::DrawSequence()
+{
+    if (!mArchitecture)
+        return;
+    const Model::Architecture& arch = *mArchitecture;
+    const Model::Prediction& p = mPrediction;
+    int layer = -1;     // The first recurrent layer.
+    for (int s : arch.stages)
+        if (arch.layers[s].kind == Kind::Recurrent)
+        {
+            layer = s;
+            break;
+        }
+    if (layer < 0)
+        return;
+    const Model::LayerInfo& info = arch.layers[layer];
+    const int steps = arch.steps, units = info.output.Size();
+
+    if (p.digit < 0 || p.stepProbabilities.size() != size_t(steps) || p.stepActivations.size() != arch.layers.size() ||
+        p.stepActivations[info.displayLayer].size() != size_t(steps) * units)
+    {
+        ImGui::TextWrapped("The network reads the image one row per time step, top to bottom, and carries its "
+                           "%s state from one row to the next. Draw a digit to see its state and its prediction "
+                           "after every row.", info.name.c_str());
+        return;
+    }
+    const std::vector<float>& states = p.stepActivations[info.displayLayer];
+
+    std::vector<float> probabilities(size_t(steps) * K), rowNumbers(static_cast<size_t>(steps));
+    std::array<std::vector<float>, K> perDigit;
+    std::vector<int> leader(static_cast<size_t>(steps));
+    for (int t = 0; t < steps; ++t)
+    {
+        rowNumbers[t] = float(t + 1);
+        const auto& step = p.stepProbabilities[t];
+        leader[t] = int(std::max_element(step.begin(), step.end()) - step.begin());
+        for (int d = 0; d < K; ++d)
+        {
+            probabilities[size_t(t) * K + d] = step[d];
+            perDigit[d].push_back(step[d]);
+        }
+    }
+    int settled = steps - 1;    // From this row on the final prediction stays the most likely digit.
+    while (settled > 0 && leader[settled - 1] == p.digit)
+        --settled;
+    ImGui::TextWrapped("One image row per step, top to bottom. Prediction %d from row %d on (final %.0f%%).",
+                       p.digit, settled + 1, 100.f * p.probabilities[p.digit]);
+
+    // --- Image | recurrent state | probabilities, one row per step ----------------
+    const ImVec2 avail = ImGui::GetContentRegionAvail();
+    const float lineHeight = ImGui::GetTextLineHeightWithSpacing();
+    const float spacing = ImGui::GetStyle().ItemSpacing.x;
+    // The probability columns are at least as wide as their digit labels; the image and the
+    // state share the rest of the width with square cells.
+    const float digitWidth = ImGui::CalcTextSize("0").x + 4.f;
+    const float minProbabilityWidth = digitWidth * float(K);
+    const float widthFactor = 1.f + float(units) / float(steps);
+    const float plotHeight = std::max(60.f, std::min(avail.y * 0.55f - 2.f * lineHeight,
+                                                     (avail.x - 2.f * spacing - minProbabilityWidth - 4.f) / widthFactor));
+    const float cell = plotHeight / float(steps);
+    const float probabilityWidth = std::max(minProbabilityWidth, cell * float(K));
+    // Locked axes instead of ImPlotFlags_NoInputs, which would also disable IsPlotHovered().
+    const ImPlotFlags flags = ImPlotFlags_CanvasOnly;
+    int hoveredRow = -1;
+    const auto trackRow = [&]() {
+        if (ImPlot::IsPlotHovered())
+            hoveredRow = std::clamp(int(double(steps) - ImPlot::GetPlotMousePos().y), 0, steps - 1);
+        if (mSequenceRow >= 0)
+        {
+            // Outline the row of the hovered step.
+            const ImVec2 a = ImPlot::PlotToPixels(ImPlot::GetPlotLimits().X.Min, double(steps - mSequenceRow));
+            const ImVec2 b = ImPlot::PlotToPixels(ImPlot::GetPlotLimits().X.Max, double(steps - mSequenceRow - 1));
+            ImPlot::PushPlotClipRect();
+            ImPlot::GetPlotDrawList()->AddRect(a, b, IM_COL32(255, 255, 255, 220), 0.f, 0, 1.5f);
+            ImPlot::PopPlotClipRect();
+        }
+    };
+    std::array<float, K> digitX{};
+    float digitY = 0.f;
+
+    ImPlot::PushStyleVar(ImPlotStyleVar_PlotPadding, ImVec2(0.f, 0.f));
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted("input rows");
+    if (ImPlot::BeginPlot("##seq_input", ImVec2(plotHeight, plotHeight), flags))
+    {
+        ImPlot::SetupAxes(nullptr, nullptr, CANVAS_AXES, CANVAS_AXES);
+        ImPlot::SetupAxesLimits(0.0, double(N), 0.0, double(steps), ImPlotCond_Always);
+        ImPlot::PushColormap(ImPlotColormap_Viridis);
+        ImPlot::PlotHeatmap("##rows", &p.input[0][0], N, N, 0.0, 1.0, nullptr, ImPlotPoint(0, 0),
+                            ImPlotPoint(double(N), double(steps)));
+        ImPlot::PopColormap();
+        trackRow();
+        ImPlot::EndPlot();
+    }
+    ImGui::EndGroup();
+    ImGui::SameLine();
+
+    ImGui::BeginGroup();
+    ImGui::Text("%s output (%d units)", info.name.c_str(), units);
+    if (ImPlot::BeginPlot("##seq_state", ImVec2(cell * float(units), plotHeight), flags))
+    {
+        ImPlot::SetupAxes(nullptr, nullptr, CANVAS_AXES, CANVAS_AXES);
+        ImPlot::SetupAxesLimits(0.0, double(units), 0.0, double(steps), ImPlotCond_Always);
+        ImPlot::PushColormap(ImPlotColormap_RdBu);
+        ImPlot::PlotHeatmap("##state", states.data(), steps, units, -1.0, 1.0, nullptr, ImPlotPoint(0, 0),
+                            ImPlotPoint(double(units), double(steps)));
+        ImPlot::PopColormap();
+        trackRow();
+        ImPlot::EndPlot();
+    }
+    ImGui::EndGroup();
+    ImGui::SameLine();
+
+    ImGui::BeginGroup();
+    ImGui::TextUnformatted("digit");
+    if (ImPlot::BeginPlot("##seq_probabilities", ImVec2(probabilityWidth, plotHeight), flags))
+    {
+        ImPlot::SetupAxes(nullptr, nullptr, CANVAS_AXES, CANVAS_AXES);
+        ImPlot::SetupAxesLimits(0.0, double(K), 0.0, double(steps), ImPlotCond_Always);
+        ImPlot::PushColormap(ImPlotColormap_Viridis);
+        ImPlot::PlotHeatmap("##probabilities", probabilities.data(), steps, K, 0.0, 1.0, nullptr, ImPlotPoint(0, 0),
+                            ImPlotPoint(double(K), double(steps)));
+        ImPlot::PopColormap();
+        trackRow();
+        for (int d = 0; d < K; ++d)
+            digitX[d] = ImPlot::PlotToPixels(d + 0.5, 0.0).x;
+        digitY = ImPlot::PlotToPixels(0.0, 0.0).y;
+        ImPlot::EndPlot();
+    }
+    ImGui::EndGroup();
+    ImPlot::PopStyleVar();
+
+    // Digit labels under the probability columns.
+    ImDrawList* draw = ImGui::GetWindowDrawList();
+    for (int d = 0; d < K; ++d)
+        draw->AddText(ImVec2(digitX[d] - 0.5f * ImGui::CalcTextSize(DIGIT_LABELS[d]).x, digitY + 2.f),
+                      ImGui::GetColorU32(ImGuiCol_Text), DIGIT_LABELS[d]);
+    ImGui::Dummy(ImVec2(1.f, lineHeight));
+
+    // --- Probability of each digit after each row ---------------------------------
+    if (ImPlot::BeginPlot("Probability after each row", ImVec2(-1.f, std::max(80.f, ImGui::GetContentRegionAvail().y)),
+                          ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect))
+    {
+        ImPlot::SetupAxes("rows read", nullptr, ImPlotAxisFlags_Lock, ImPlotAxisFlags_Lock);
+        ImPlot::SetupAxesLimits(1.0, double(steps), 0.0, 1.0, ImPlotCond_Always);
+        ImPlot::SetupLegend(ImPlotLocation_East, ImPlotLegendFlags_Outside);
+        ImPlot::PushColormap(ImPlotColormap_Deep);      // Same digit colors as the embeddings.
+        for (int d = 0; d < K; ++d)
+        {
+            ImPlotSpec spec;
+            spec.LineColor = ImPlot::GetColormapColor(d);
+            spec.LineWeight = d == p.digit ? 3.f : 1.2f;
+            ImPlot::PlotLine(DIGIT_LABELS[d], rowNumbers.data(), perDigit[d].data(), steps, spec);
+        }
+        ImPlot::PopColormap();
+        if (ImPlot::IsPlotHovered())
+            hoveredRow = std::clamp(int(std::lround(ImPlot::GetPlotMousePos().x)) - 1, 0, steps - 1);
+        if (mSequenceRow >= 0)
+        {
+            const double x = double(mSequenceRow + 1);
+            ImPlotSpec spec;
+            spec.LineColor = ImVec4(1.f, 1.f, 1.f, 0.6f);
+            ImPlot::PlotInfLines("##row", &x, 1, spec);
+        }
+        ImPlot::EndPlot();
+    }
+
+    mSequenceRow = hoveredRow;
+    if (hoveredRow >= 0)
+    {
+        const auto& step = p.stepProbabilities[hoveredRow];
+        std::array<int, K> order{};
+        for (int d = 0; d < K; ++d)
+            order[d] = d;
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return step[a] > step[b]; });
+        ImGui::BeginTooltip();
+        ImGui::Text("After row %d of %d:", hoveredRow + 1, steps);
+        for (int k = 0; k < 3; ++k)
+            ImGui::Text("  %d: %.1f%%", order[k], 100.f * step[order[k]]);
+        ImGui::EndTooltip();
+    }
 }
 
 void View::DrawFilters()

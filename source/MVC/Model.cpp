@@ -6,9 +6,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cctype>
 #include <exception>
+#include <functional>
 #include <iostream>
 #include <stdexcept>
+#include <type_traits>
 #include <typeinfo>
 #if defined(__GNUG__)
 #include <cxxabi.h>
@@ -34,11 +37,13 @@ const Model::NetworkSnapshot::Layer* Model::NetworkSnapshot::Find(int layer) con
 namespace
 {
     // Training hyper-parameters.
-    constexpr size_t MAX_ITERATIONS = 80'000;       // Number of samples visited (~1.4 epochs).
-    // Cosine-decayed learning rate. Measured test accuracy after 80k samples:
-    // constant 1.2e-3: 96.6%, cosine 2e-3 -> 2e-4: 96.7%, cosine 3e-3 -> 1e-4: 97.7%.
-    constexpr double STEP_SIZE = 3e-3;              // Initial learning rate...
-    constexpr double MIN_STEP_SIZE = 1e-4;          // ...decayed down to this value.
+    //! Training length and cosine-decayed learning rate; each network type has its own (SCHEDULE).
+    struct Schedule
+    {
+        size_t maxIterations;   //!< Number of samples visited.
+        double stepSize;        //!< Initial learning rate...
+        double minStepSize;     //!< ...decayed down to this value.
+    };
     constexpr size_t BATCH_SIZE = 100;
 
     // Monitoring.
@@ -53,13 +58,61 @@ namespace
     constexpr int N = Model::IMAGE_SIZE;
     constexpr double PI = 3.14159265358979323846;
 
+    // He initialization suits the (Leaky)ReLU layers. The uniform [-1, 1]
+    // RandomInitialization produced logits in the hundreds (initial loss ~126
+    // instead of ln(10) ~ 2.3) and trained very slowly.
     using FFNType = mlpack::FFN<mlpack::NegativeLogLikelihood, mlpack::HeInitialization>;
+    // HeInitialization scales by each layer's total weight count, which leaves an
+    // LSTM with tiny weights that learn very slowly; small uniform weights work.
+    using RNNType = mlpack::RNN<mlpack::NegativeLogLikelihood, mlpack::RandomInitialization>;
+
+    // --- Compile-time description of the network types -------------------------
+    //
+    // Everything that differs between a feed-forward and a recurrent network (how
+    // the network is constructed, the shape of the data, how to run it) is chosen
+    // at compile time from these traits, so NetworkImpl<FFNType> and
+    // NetworkImpl<RNNType> (below) share one implementation.
+
+    //! True for mlpack::RNN<...>, whatever its template arguments.
+    template<typename NetType>
+    struct IsRecurrent : std::false_type {};
+    template<typename OutputLayer, typename Initialization, typename MatType>
+    struct IsRecurrent<mlpack::RNN<OutputLayer, Initialization, MatType>> : std::true_type {};
+    template<typename NetType>
+    inline constexpr bool IS_RECURRENT = IsRecurrent<NetType>::value;
+
+    //! Data the network trains on: one column per image (FFN), or
+    //! (pixels per row) x images x rows (RNN: slice t holds row t of every image).
+    template<typename NetType>
+    using DataType = std::conditional_t<IS_RECURRENT<NetType>, arma::cube, arma::mat>;
+
+    //! The mlpack network type for a Model::NetworkType.
+    template<Model::NetworkType Type>
+    struct NetworkFor;
+    template<>
+    struct NetworkFor<Model::NetworkType::FeedForward> { using type = FFNType; };
+    template<>
+    struct NetworkFor<Model::NetworkType::Recurrent> { using type = RNNType; };
+
+    //! Training schedule of each network type (cosine decay from stepSize to minStepSize).
+    //! CNN, test accuracy after 80k samples (~1.4 epochs): constant 1.2e-3: 96.6%,
+    //! cosine 2e-3 -> 2e-4: 96.7%, cosine 3e-3 -> 1e-4: 97.7%.
+    template<typename NetType>
+    inline constexpr Schedule SCHEDULE{ 80'000, 3e-3, 1e-4 };
+    //! LSTM(64), test accuracy: 3e-3 for 80k samples: 73.7%, 240k: 86.6%; 1e-2 for 80k: 92.5%,
+    //! 240k (~4 epochs, 2.5 minutes): 95.3%; 2e-2: 92.9%, 3e-2: 91.0%; LSTM(128) with 1e-2: 91.9%.
+    template<>
+    inline constexpr Schedule SCHEDULE<RNNType>{ 240'000, 1e-2, 1e-4 };
+
+    //! Range of the uniform initial weights of a recurrent network.
+    constexpr double RNN_INIT_RANGE = 0.1;
 
     /*
-     * The network. It can be changed freely: the views read the structure from
-     * the built network (see DescribeNetwork()). Requirements: the input is the
-     * 28x28 image, the last Linear layer has NUM_CLASSES outputs and is followed
-     * only by LogSoftMax (the output layer is NegativeLogLikelihood).
+     * The networks. They can be changed freely: the views read the structure from
+     * the built network (see DescribeNetwork()). Requirements: the last Linear
+     * layer has NUM_CLASSES outputs and is followed only by LogSoftMax (the output
+     * layer is NegativeLogLikelihood). The feed-forward network gets the 28x28
+     * image, the recurrent one a row of 28 pixels per time step.
      *
      * LeNet-5 like architecture:
      *   28x28x1 --- conv (6 filters 5x5, stride 1) ---> 24x24x6
@@ -104,6 +157,68 @@ namespace
         net.Add<mlpack::Linear>(Model::NUM_CLASSES);      // 16 -> 10
         net.Add<mlpack::LogSoftMax>();
         net.InputDimensions() = { size_t(N), size_t(N) };*/
+    }
+
+    /*
+     * Recurrent network: reads the image top to bottom, one row of 28 pixels per
+     * time step, and classifies it after the last row.
+     *   28 pixels/step --- LSTM (64 units) ---> 64   (state carried to the next step)
+     *                  --- dense -------------> 10   (only used after the last step)
+     *                  --- LogSoftMax
+     */
+    void BuildArchitecture(RNNType& net)
+    {
+        net.Add<mlpack::LSTM>(64);
+        net.Add<mlpack::Linear>(Model::NUM_CLASSES);
+        net.Add<mlpack::LogSoftMax>();
+        net.InputDimensions() = { size_t(N) };      // One image row per time step.
+    }
+
+    //! Construct a network: an RNN backpropagates through all N rows and has one label per image.
+    template<typename NetType>
+    NetType MakeNetwork()
+    {
+        if constexpr (IS_RECURRENT<NetType>)
+            return NetType(N /* BPTT steps */, true /* single response per sequence */,
+                           mlpack::NegativeLogLikelihood(), mlpack::RandomInitialization(-RNN_INIT_RANGE, RNN_INIT_RANGE));
+        else
+            return NetType();
+    }
+
+    //! Images (one column each, row-major pixels) in the layout the network expects.
+    template<typename NetType>
+    DataType<NetType> ToPredictors(const arma::mat& images)
+    {
+        if constexpr (IS_RECURRENT<NetType>)
+        {
+            arma::cube sequences(N, images.n_cols, N);
+            for (int row = 0; row < N; ++row)
+                sequences.slice(row) = images.rows(row * N, row * N + N - 1);
+            return sequences;
+        }
+        else
+            return images;
+    }
+
+    //! Labels (1 x images) in the layout the network expects.
+    template<typename NetType>
+    DataType<NetType> ToResponses(arma::mat labels)
+    {
+        if constexpr (IS_RECURRENT<NetType>)
+        {
+            arma::cube responses(1, labels.n_cols, 1);
+            responses.slice(0) = labels;
+            return responses;
+        }
+        else
+            return labels;
+    }
+
+    //! "LSTM" -> "lstm".
+    std::string Lowercase(std::string text)
+    {
+        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+        return text;
     }
 
     //! "class mlpack::LeakyReLUType<arma::Mat<double> >" -> "LeakyReLU".
@@ -152,13 +267,19 @@ namespace
      * Read the layer structure of a network whose parameters have been
      * initialized. Throws if the network can't classify MNIST digits.
      */
-    Model::Architecture DescribeNetwork(FFNType& net)
+    template<typename NetType>
+    Model::Architecture DescribeNetwork(NetType& net)
     {
         using Kind = Model::LayerInfo::Kind;
         Model::Architecture arch;
+        if constexpr (IS_RECURRENT<NetType>)
+        {
+            arch.recurrent = true;
+            arch.steps = N;
+        }
         const auto& layers = net.Network();
         std::vector<size_t> inputDims = net.InputDimensions();
-        int convCount = 0, poolCount = 0, denseCount = 0;
+        int convCount = 0, poolCount = 0, denseCount = 0, recurrentCount = 0;
         size_t offset = 0;
 
         for (size_t i = 0; i < layers.size(); ++i)
@@ -190,6 +311,11 @@ namespace
             {
                 info.kind = Kind::Dense;
                 info.name = "dense" + std::to_string(++denseCount);
+            }
+            else if (dynamic_cast<mlpack::RecurrentLayer<arma::mat>*>(layer))
+            {
+                info.kind = Kind::Recurrent;
+                info.name = Lowercase(info.type) + std::to_string(++recurrentCount);   // "lstm1", "gru1", ...
             }
             else
             {
@@ -236,38 +362,10 @@ namespace
         return arch;
     }
 
-    double CosineStepSize(size_t samplesSeen)
+    double CosineStepSize(const Schedule& schedule, size_t samplesSeen)
     {
-        const double t = std::min(1.0, double(samplesSeen) / double(MAX_ITERATIONS));
-        return MIN_STEP_SIZE + 0.5 * (STEP_SIZE - MIN_STEP_SIZE) * (1.0 + std::cos(PI * t));
-    }
-
-    size_t CountCorrect(FFNType& net, const arma::mat& data, const arma::urowvec& labels)
-    {
-        arma::mat output;
-        net.Predict(data, output);
-        const arma::urowvec predicted = arma::index_max(output, 0);
-        return arma::accu(predicted == labels);
-    }
-
-    /*!
-     * Run `input` through layers [0, lastLayer] one by one, calling
-     * visit(layerIndex, activation) after each layer. FFN::Forward(begin, end)
-     * can't be used for this: it sizes its output for the network's last layer.
-     */
-    template<typename Visitor>
-    arma::mat ForwardThrough(FFNType& net, const arma::mat& input, size_t lastLayer, Visitor&& visit)
-    {
-        const auto& layers = net.Network();
-        arma::mat activation = input;
-        for (size_t i = 0; i <= lastLayer && i < layers.size(); ++i)
-        {
-            arma::mat next(layers[i]->OutputSize(), input.n_cols);
-            layers[i]->Forward(activation, next);
-            activation = std::move(next);
-            visit(i, activation);
-        }
-        return activation;
+        const double t = std::min(1.0, double(samplesSeen) / double(schedule.maxIterations));
+        return schedule.minStepSize + 0.5 * (schedule.stepSize - schedule.minStepSize) * (1.0 + std::cos(PI * t));
     }
 
     /*!
@@ -374,17 +472,42 @@ namespace
     }
 }
 
-struct Model::Network
+class TrainingMonitor;
+
+/*!
+ * The network, type-erased so the Model doesn't depend on the network type.
+ * Implemented by NetworkImpl<FFNType> and NetworkImpl<RNNType> below. Images
+ * are always passed as one column per image (row-major pixels, like
+ * MNISTReader); the implementation converts them to the network's layout.
+ */
+class NetworkBase
 {
-    // He initialization suits the LeakyReLU layers. The uniform [-1, 1]
-    // RandomInitialization produced logits in the hundreds (initial loss ~126
-    // instead of ln(10) ~ 2.3) and trained very slowly.
-    FFNType ffn;
-    // Same architecture; receives a copy of the parameters for the periodic
-    // accuracy checks, so the network being trained is never disturbed (and
-    // its training data is never copied).
-    FFNType evaluator;
-    Architecture arch;              //!< Structure of both networks (DescribeNetwork()).
+public:
+    //! Visitor for Forward(): called with (time step, layer index, layer output).
+    using Visitor = std::function<void(size_t, size_t, const arma::mat&)>;
+
+    virtual ~NetworkBase() = default;
+
+    //! Build the network and its evaluator, initialize the parameters and fill `arch`.
+    virtual void Build() = 0;
+    virtual const arma::mat& Parameters() const = 0;
+    virtual Schedule TrainingSchedule() const = 0;
+    //! Train on `images` with `labels` (1 x images); returns the final objective.
+    virtual double Train(arma::mat images, arma::mat labels, ens::Adam& optimizer, TrainingMonitor& monitor) = 0;
+    //! Copy the current parameters into the evaluator.
+    virtual void SyncEvaluator() = 0;
+    //! Log-probabilities (NUM_CLASSES x images), from the trained network or the evaluator.
+    virtual arma::mat Classify(const arma::mat& images, bool useEvaluator) = 0;
+    /*!
+     * Run `images` through layers [0, lastLayer], one layer at a time, calling
+     * visit(step, layer, output) after each layer (a recurrent network does this for
+     * every time step). Returns the output of `lastLayer` after the last step.
+     * FFN::Forward(begin, end) can't be used for this: it sizes its output for the
+     * network's last layer.
+     */
+    virtual arma::mat Forward(const arma::mat& images, size_t lastLayer, bool useEvaluator, const Visitor& visit) = 0;
+
+    Model::Architecture arch;       //!< Structure of the network (DescribeNetwork()).
 
     arma::mat validationData, trainEvalData;
     arma::urowvec validationLabels, trainEvalLabels;
@@ -401,12 +524,12 @@ struct Model::Network
 class TrainingMonitor
 {
 public:
-    explicit TrainingMonitor(Model& model) : mModel(model) {}
+    TrainingMonitor(Model& model, const Schedule& schedule) : mModel(model), mSchedule(schedule) {}
 
     template<typename OptimizerType, typename FunctionType, typename MatType>
     void BeginOptimization(OptimizerType& optimizer, FunctionType&, MatType&)
     {
-        optimizer.StepSize() = CosineStepSize(0) * double(optimizer.BatchSize());
+        optimizer.StepSize() = CosineStepSize(mSchedule, 0) * double(optimizer.BatchSize());
     }
 
     template<typename OptimizerType, typename FunctionType, typename MatType>
@@ -429,17 +552,141 @@ public:
     {
         // Since ensmallen 3.10 SGD-like optimizers divide the step size by the
         // batch size. Adam is invariant to gradient scale, so multiply it back.
-        optimizer.StepSize() = CosineStepSize(mModel.mSamplesSeen.load()) * double(optimizer.BatchSize());
+        optimizer.StepSize() = CosineStepSize(mSchedule, mModel.mSamplesSeen.load()) * double(optimizer.BatchSize());
         return false;
     }
 
 private:
     Model& mModel;
+    const Schedule mSchedule;
     double mLastLoss = 0.0;
 };
 
-Model::Model(std::string mnistDataPath)
-    : mNetwork(std::make_unique<Network>()), mDataPath(std::move(mnistDataPath))
+namespace
+{
+    /*!
+     * NetworkBase for an mlpack network type (FFNType or RNNType). The
+     * differences between the two are resolved at compile time (IS_RECURRENT).
+     */
+    template<typename NetType>
+    class NetworkImpl final : public NetworkBase
+    {
+    public:
+        static constexpr bool RECURRENT = IS_RECURRENT<NetType>;
+
+        void Build() override
+        {
+            // Initialize the parameters now (Train() would otherwise do it) so the
+            // structure can be read. The evaluator only ever receives copies.
+            BuildArchitecture(mNet);
+            BuildArchitecture(mEvaluator);
+            mNet.Reset();
+            arch = DescribeNetwork(mNet);
+        }
+
+        const arma::mat& Parameters() const override { return mNet.Parameters(); }
+        Schedule TrainingSchedule() const override { return SCHEDULE<NetType>; }
+
+        double Train(arma::mat images, arma::mat labels, ens::Adam& optimizer, TrainingMonitor& monitor) override
+        {
+            if constexpr (RECURRENT)
+            {
+                arma::cube predictors = ToPredictors<NetType>(images);
+                images.reset();     // The network got a rearranged copy; free the original.
+                return mNet.Train(std::move(predictors), ToResponses<NetType>(std::move(labels)), optimizer, monitor);
+            }
+            else
+                return mNet.Train(std::move(images), std::move(labels), optimizer, monitor);
+        }
+
+        void SyncEvaluator() override { mEvaluator.Parameters() = mNet.Parameters(); }
+
+        arma::mat Classify(const arma::mat& images, bool useEvaluator) override
+        {
+            DataType<NetType> output;
+            Select(useEvaluator).Predict(ToPredictors<NetType>(images), output);
+            if constexpr (RECURRENT)
+                return output.slice(output.n_slices - 1);   // Single response: the prediction after the last row.
+            else
+                return output;
+        }
+
+        arma::mat Forward(const arma::mat& images, size_t lastLayer, bool useEvaluator, const Visitor& visit) override
+        {
+            const auto& layers = Select(useEvaluator).Network();
+            const size_t count = images.n_cols;
+            lastLayer = std::min(lastLayer, layers.size() - 1);
+
+            // The recurrent layers keep their state from one step to the next; in
+            // forward-only mode one step of storage is enough (as in RNN::Predict()).
+            std::vector<mlpack::RecurrentLayer<arma::mat>*> recurrent;
+            if constexpr (RECURRENT)
+                for (mlpack::Layer<arma::mat>* layer : layers)
+                    if (auto* r = dynamic_cast<mlpack::RecurrentLayer<arma::mat>*>(layer))
+                    {
+                        r->ClearRecurrentState(0, count);
+                        recurrent.push_back(r);
+                    }
+
+            const size_t steps = RECURRENT ? size_t(N) : 1;
+            const size_t rowsPerStep = images.n_rows / steps;
+            arma::mat activation;
+            for (size_t t = 0; t < steps; ++t)
+            {
+                for (mlpack::RecurrentLayer<arma::mat>* r : recurrent)
+                {
+                    r->CurrentStep(t, t + 1 == steps);
+                    r->OnStepChanged(t, count, count, false);
+                }
+                activation = images.rows(t * rowsPerStep, (t + 1) * rowsPerStep - 1);
+                for (size_t i = 0; i <= lastLayer; ++i)
+                {
+                    arma::mat next(layers[i]->OutputSize(), count);
+                    layers[i]->Forward(activation, next);
+                    activation = std::move(next);
+                    visit(t, i, activation);
+                }
+            }
+            return activation;
+        }
+
+    private:
+        NetType& Select(bool useEvaluator) { return useEvaluator ? mEvaluator : mNet; }
+
+        NetType mNet = MakeNetwork<NetType>();
+        // Same architecture; receives a copy of the parameters for the periodic
+        // accuracy checks, so the network being trained is never disturbed (and
+        // its training data is never copied).
+        NetType mEvaluator = MakeNetwork<NetType>();
+    };
+
+    template<Model::NetworkType Type>
+    std::unique_ptr<NetworkBase> CreateNetwork()
+    {
+        return std::make_unique<NetworkImpl<typename NetworkFor<Type>::type>>();
+    }
+
+    std::unique_ptr<NetworkBase> CreateNetwork(Model::NetworkType type)
+    {
+        switch (type)
+        {
+        case Model::NetworkType::Recurrent:
+            return CreateNetwork<Model::NetworkType::Recurrent>();
+        case Model::NetworkType::FeedForward:
+        default:
+            return CreateNetwork<Model::NetworkType::FeedForward>();
+        }
+    }
+
+    size_t CountCorrect(NetworkBase& net, const arma::mat& data, const arma::urowvec& labels)
+    {
+        const arma::urowvec predicted = arma::index_max(net.Classify(data, true), 0);
+        return arma::accu(predicted == labels);
+    }
+}
+
+Model::Model(std::string mnistDataPath, NetworkType type)
+    : mNetwork(CreateNetwork(type)), mDataPath(std::move(mnistDataPath))
 {
 }
 
@@ -564,7 +811,7 @@ void Model::TakeSnapshot(size_t batch, const double* gradient, size_t gradientSi
     // concatenated in layer order. Convolution kernels are (width x height)
     // slices; mlpack's "width" axis is our column axis, so every kernel is
     // already a row-major image.
-    const arma::mat& parameters = mNetwork->ffn.Parameters();
+    const arma::mat& parameters = mNetwork->Parameters();
     const Architecture& arch = mNetwork->arch;
     for (size_t i = 0; i < arch.layers.size(); ++i)
     {
@@ -591,13 +838,13 @@ void Model::TakeSnapshot(size_t batch, const double* gradient, size_t gradientSi
 
 void Model::MeasureAccuracy(size_t batch)
 {
-    Network& net = *mNetwork;
-    net.evaluator.Parameters() = net.ffn.Parameters();
+    NetworkBase& net = *mNetwork;
+    net.SyncEvaluator();
 
     AccuracyPoint point;
     point.batch = float(batch);
-    point.train = float(CountCorrect(net.evaluator, net.trainEvalData, net.trainEvalLabels)) / float(net.trainEvalData.n_cols);
-    point.validation = float(CountCorrect(net.evaluator, net.validationData, net.validationLabels)) / float(net.validationData.n_cols);
+    point.train = float(CountCorrect(net, net.trainEvalData, net.trainEvalLabels)) / float(net.trainEvalData.n_cols);
+    point.validation = float(CountCorrect(net, net.validationData, net.validationLabels)) / float(net.validationData.n_cols);
 
     std::lock_guard<std::mutex> lock(mMutex);
     mAccuracy.push_back(point);
@@ -606,14 +853,15 @@ void Model::MeasureAccuracy(size_t batch)
 void Model::MeasureEmbedding(size_t batch)
 {
     // Must follow MeasureAccuracy(): the evaluator already holds the current parameters.
-    Network& net = *mNetwork;
+    NetworkBase& net = *mNetwork;
     if (net.embeddingData.n_cols == 0)
         return;
 
     arma::mat features;
-    const arma::mat logits = ForwardThrough(net.evaluator, net.embeddingData, size_t(net.arch.logitsLayer),
-        [&](size_t layer, const arma::mat& activation) {
-            if (layer == size_t(net.arch.featureLayer))
+    const size_t lastStep = size_t(net.arch.steps) - 1;
+    const arma::mat logits = net.Forward(net.embeddingData, size_t(net.arch.logitsLayer), true,
+        [&](size_t step, size_t layer, const arma::mat& activation) {
+            if (step == lastStep && layer == size_t(net.arch.featureLayer))
                 features = activation;
         });
     EmbeddingFrame frame;
@@ -675,7 +923,7 @@ void Model::Run()
 
         // Hold out the last VALIDATION_SIZE training samples for validation and
         // keep a fixed training subset for measuring training accuracy.
-        Network& net = *mNetwork;
+        NetworkBase& net = *mNetwork;
         const size_t trainCount = trainData.n_cols - VALIDATION_SIZE;
         net.validationData = trainData.cols(trainCount, trainData.n_cols - 1);
         net.validationLabels = arma::conv_to<arma::urowvec>::from(trainLabels.cols(trainCount, trainData.n_cols - 1));
@@ -729,14 +977,9 @@ void Model::Run()
             mDatasetInfo = std::move(info);
         }
 
-        // Initialize the parameters now (Train() would otherwise do it) so the
-        // structure can be read. The evaluator only ever receives copies.
-        BuildArchitecture(net.ffn);
-        BuildArchitecture(net.evaluator);
-        net.ffn.Reset();
-        net.arch = DescribeNetwork(net.ffn);
-        std::cout << "Network: " << net.arch.description << " (" << net.ffn.Parameters().n_elem
-                  << " parameters)" << std::endl;
+        net.Build();
+        std::cout << "Network: " << (net.arch.recurrent ? "28 rows of 28 pixels -> " : "") << net.arch.description
+                  << " (" << net.Parameters().n_elem << " parameters)" << std::endl;
         {
             std::lock_guard<std::mutex> lock(mMutex);
             mArchitecture = std::make_shared<const Architecture>(net.arch);
@@ -748,24 +991,25 @@ void Model::Run()
             return;
         }
 
-        mTotalSamples = MAX_ITERATIONS;
+        const Schedule schedule = net.TrainingSchedule();
+        mTotalSamples = schedule.maxIterations;
         SetState(State::Training, "Training on " + std::to_string(trainCount) + " samples (" +
                  std::to_string(VALIDATION_SIZE) + " held out for validation) ...");
 
         // The step size is set by TrainingMonitor (cosine schedule, scaled by the batch size).
         ens::Adam optimizer(
-            STEP_SIZE * BATCH_SIZE, // Step size of the optimizer.
+            schedule.stepSize * BATCH_SIZE, // Step size of the optimizer.
             BATCH_SIZE,     // Batch size.
             0.9,            // Exponential decay rate for the first moment estimates.
             0.999,          // Exponential decay rate for the weighted infinity norm estimates.
             1e-8,           // Value used to initialise the mean squared gradient parameter.
-            MAX_ITERATIONS, // Max number of iterations (samples visited).
+            schedule.maxIterations, // Max number of iterations (samples visited).
             1e-6,           // Tolerance.
             true            // Shuffle.
         );
 
-        TrainingMonitor monitor(*this);
-        const double objective = net.ffn.Train(std::move(trainData), std::move(trainLabels), optimizer, monitor);
+        TrainingMonitor monitor(*this, schedule);
+        const double objective = net.Train(std::move(trainData), std::move(trainLabels), optimizer, monitor);
 
         if (mShutdownRequested)
         {
@@ -797,8 +1041,7 @@ void Model::Run()
                 return;
             }
             const size_t last = std::min(first + TEST_CHUNK, size_t(testData.n_cols)) - 1;
-            arma::mat output;   // Log-probabilities, NUM_CLASSES x chunk.
-            net.ffn.Predict(testData.cols(first, last), output);
+            const arma::mat output = net.Classify(testData.cols(first, last), false);    // Log-probabilities, NUM_CLASSES x chunk.
 
             for (size_t j = 0; j < output.n_cols; ++j)
             {
@@ -860,21 +1103,36 @@ Model::Prediction Model::Predict(const Image& drawing)
         for (int c = 0; c < N; ++c)
             input(r * N + c, 0) = prediction.input[r][c];
 
-    FFNType& ffn = mNetwork->ffn;
-    arma::mat output;
-    ffn.Predict(input, output);
+    // Capture every layer's output (and, for a recurrent network, every step's).
+    // Each map is stored (width x height) column-major by mlpack, which is
+    // row-major in our orientation, so the blocks can be displayed directly.
+    // The last layer is LogSoftMax, so its output is the log-probabilities.
+    const Architecture& arch = mNetwork->arch;
+    const size_t layerCount = arch.layers.size();
+    const size_t lastStep = size_t(arch.steps) - 1;
+    prediction.activations.resize(layerCount);
+    if (arch.recurrent)
+    {
+        prediction.stepActivations.resize(layerCount);
+        prediction.stepProbabilities.resize(size_t(arch.steps));
+    }
+    const arma::mat output = mNetwork->Forward(input, layerCount - 1, false,
+        [&](size_t step, size_t layer, const arma::mat& activation) {
+            if (arch.recurrent)
+            {
+                std::vector<float>& steps = prediction.stepActivations[layer];
+                for (double value : activation)
+                    steps.push_back(float(value));
+                if (layer + 1 == layerCount)
+                    for (int i = 0; i < NUM_CLASSES; ++i)
+                        prediction.stepProbabilities[step][i] = float(std::exp(activation(i, 0)));
+            }
+            if (step == lastStep)
+                prediction.activations[layer] = arma::conv_to<std::vector<float>>::from(activation);
+        });
 
     prediction.digit = int(output.col(0).index_max());
     for (int i = 0; i < NUM_CLASSES; ++i)
         prediction.probabilities[i] = float(std::exp(output(i, 0)));
-
-    // Capture every layer's output. Each map is stored (width x height)
-    // column-major by mlpack, which is row-major in our orientation, so the
-    // blocks can be displayed directly.
-    const size_t layerCount = mNetwork->arch.layers.size();
-    prediction.activations.resize(layerCount);
-    ForwardThrough(ffn, input, layerCount - 1, [&](size_t layer, const arma::mat& activation) {
-        prediction.activations[layer] = arma::conv_to<std::vector<float>>::from(activation);
-    });
     return prediction;
 }

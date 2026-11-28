@@ -2,8 +2,9 @@
 
 A sandbox for learning the [mlpack](https://www.mlpack.org/) C++ machine learning library.
 
-The application trains a small LeNet-5 style convolutional network on MNIST in a
-background thread and visualises it with Dear ImGui / ImPlot:
+The application trains a small LeNet-5 style convolutional network (or, with `--rnn`, a
+recurrent LSTM network) on MNIST in a background thread and visualises it with
+Dear ImGui / ImPlot:
 
 * **Training** – per-batch loss with a moving average, train vs. validation accuracy
   (2,000 held-out samples), gradient norm and the cosine learning-rate schedule on a
@@ -15,6 +16,8 @@ background thread and visualises it with Dear ImGui / ImPlot:
   for your drawing; hover over a node for its activation map and kernels), the first conv
   layer's kernels updating live during training, the feature
   maps your drawing produces in both conv layers, and weight/gradient histograms per layer.
+  For the recurrent network, a *Sequence* tab shows how it reads your drawing row by row:
+  the LSTM state and the class probabilities after every row.
 * **Data** – a 2-D PCA of 1,000 held-out images colored by digit, computed from the raw
   pixels, the 256 features after the second pooling layer, or the 10 logits; the network
   projections are recomputed during training and can be replayed with a slider. Also the
@@ -60,21 +63,37 @@ bounds checks and are much slower.
 ## Run
 
 ```sh
-mlpack_sandbox [path/to/MNIST_DATABASE]
+mlpack_sandbox [--rnn] [path/to/MNIST_DATABASE]
 ```
 
-Without an argument the `MNIST_DATABASE` directory of this repository is used.
+Without a path the `MNIST_DATABASE` directory of this repository is used.
+
+| Network | Option | Input | Test accuracy | Training time |
+|---|---|---|---|---|
+| CNN (`mlpack::FFN`) | | the whole 28x28 image | 97.7% | about 1 minute |
+| LSTM (`mlpack::RNN`) | `--rnn` | one row of 28 pixels per time step, 28 steps | 95.3% | about 2.5 minutes (240k samples) |
 
 ## Changing the network
 
-The layers are defined in `BuildArchitecture()` in `source/MVC/Model.cpp`. All views read
+The layers are defined in `source/MVC/Model.cpp`, in `BuildArchitecture(FFNType&)` for the
+feed-forward network and `BuildArchitecture(RNNType&)` for the recurrent one. All views read
 the structure from the built network (layer types, output shapes, parameter layout), so
-the graph, filters, feature maps, histograms and embeddings follow any change. The
-network must take the 28x28 image as input and end with `Linear(10)` + `LogSoftMax`.
-Convolution, max/mean pooling and linear layers get their own column in the graph;
-activation functions are shown merged into the layer before them. The layer list is
-printed at startup, e.g.:
+the graph, filters, feature maps, histograms and embeddings follow any change. A network
+must end with `Linear(10)` + `LogSoftMax`; the feed-forward one gets the 28x28 image, the
+recurrent one a row of 28 pixels per step. Convolution, max/mean pooling, recurrent (LSTM,
+GRU) and linear layers get their own column in the graph; activation functions are shown
+merged into the layer before them. The layer list is printed at startup, e.g.:
 
 ```
 Network: conv1 6@24x24 -> pool1 6@12x12 -> conv2 16@8x8 -> pool2 16@4x4 -> dense1 10 (5142 parameters)
+Network: 28 rows of 28 pixels -> lstm1 64 -> dense1 10 (24650 parameters)
 ```
+
+Both network types share one implementation, `NetworkImpl<NetType>`. A type trait,
+`IsRecurrent<NetType>`, is true for any `mlpack::RNN<...>`, and `if constexpr` branches on
+it at compile time for the parts that differ: how the network is constructed, the data
+layout (`DataType<NetType>` is `arma::mat` for an FFN and `arma::cube` for an RNN), and
+stepping the recurrent layers through time. The training schedule is a variable template,
+`SCHEDULE<NetType>`, specialized for the RNN. `NetworkFor<Model::NetworkType>` maps the
+startup choice to the mlpack type, and the rest of the model uses the type-erased
+`NetworkBase` interface.
