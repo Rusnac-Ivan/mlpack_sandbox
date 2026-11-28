@@ -73,7 +73,7 @@ namespace
      */
     void BuildArchitecture(FFNType& net)
     {
-        /*net.Add<mlpack::Convolution>(6, 5, 5, 1, 1, 0, 0);     // maps, kernel width/height, stride, padding
+        net.Add<mlpack::Convolution>(6, 5, 5, 1, 1, 0, 0);     // maps, kernel width/height, stride, padding
         net.Add<mlpack::LeakyReLU>();
         net.Add<mlpack::MaxPooling>(2, 2, 2, 2, true);
         net.Add<mlpack::Convolution>(16, 5, 5, 1, 1, 0, 0);
@@ -81,7 +81,7 @@ namespace
         net.Add<mlpack::MaxPooling>(2, 2, 2, 2, true);
         net.Add<mlpack::Linear>(Model::NUM_CLASSES);
         net.Add<mlpack::LogSoftMax>();
-        net.InputDimensions() = { size_t(N), size_t(N) };*/
+        net.InputDimensions() = { size_t(N), size_t(N) };
 
 
         /*net.Add<mlpack::Convolution>(8, 3, 3, 1, 1, 0, 0);    // 28x28x1  -> 26x26x8
@@ -97,13 +97,13 @@ namespace
         net.InputDimensions() = { size_t(N), size_t(N) };*/
 
         
-        net.Add<mlpack::Linear>(16);                      // 784 pixels -> 16
+        /*net.Add<mlpack::Linear>(16);                      // 784 pixels -> 16
         net.Add<mlpack::ReLU>();
         net.Add<mlpack::Linear>(16);                      // 16 -> 16
         net.Add<mlpack::ReLU>();
         net.Add<mlpack::Linear>(Model::NUM_CLASSES);      // 16 -> 10
         net.Add<mlpack::LogSoftMax>();
-        net.InputDimensions() = { size_t(N), size_t(N) };
+        net.InputDimensions() = { size_t(N), size_t(N) };*/
     }
 
     //! "class mlpack::LeakyReLUType<arma::Mat<double> >" -> "LeakyReLU".

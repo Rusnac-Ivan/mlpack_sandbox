@@ -22,6 +22,10 @@ background thread and visualises it with Dear ImGui / ImPlot:
 * **Digit** – a 28x28 canvas where you draw a digit and see the prediction, the class
   probabilities and the centered/scaled image the network actually receives.
 
+The plots and the network graph can be zoomed with the mouse wheel and panned by dragging;
+a right-drag zooms into a box. A zoomed plot stops following new data until you double-click
+it, which fits it again. The four training plots share the batch axis and zoom together.
+
 ![model](/Neural_network.svg)
 
 ## Dependencies

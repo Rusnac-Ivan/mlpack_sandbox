@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <unordered_map>
 
 #include <imgui.h>
 #include <backends/imgui_impl_glfw.h>
@@ -28,6 +29,53 @@ namespace
     const char* const DIGIT_LABELS[K] = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9" };
 
     bool gGlfwInitialized = false;
+
+    //! Auto-fits a plot's axes until the user zooms (mouse wheel, right-drag box) or pans (left-drag) it.
+    //! A double-click fits the plot again and turns auto-fit back on. Plots tracked by the same PlotZoom
+    //! (e.g. linked subplots) switch together. Construct it before BeginPlot, call Track() before EndPlot.
+    class PlotZoom
+    {
+    public:
+        explicit PlotZoom(const char* key) : mId(ImGui::GetID(key))
+        {
+            State& state = States()[mId];
+            // Uses last frame's hover so auto-fit is already off when ImPlot applies the input.
+            if (state.hovered && !ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
+                (ImGui::GetIO().MouseWheel != 0.f || ImGui::IsMouseDragging(ImGuiMouseButton_Left) ||
+                 ImGui::IsMouseDragging(ImGuiMouseButton_Right)))
+                state.zoomed = true;
+            state.hovered = false;
+            mFlags = state.zoomed ? ImPlotAxisFlags_None : ImPlotAxisFlags_AutoFit;
+        }
+
+        ImPlotAxisFlags Flags() const { return mFlags; }
+
+        void Track() const
+        {
+            if (ImPlot::IsPlotHovered() || ImPlot::IsAxisHovered(ImAxis_X1) || ImPlot::IsAxisHovered(ImAxis_Y1))
+            {
+                State& state = States()[mId];
+                state.hovered = true;
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                    state.zoomed = false;   // ImPlot fits this frame; auto-fit takes over from the next one.
+            }
+        }
+
+    private:
+        struct State
+        {
+            bool zoomed = false;
+            bool hovered = false;
+        };
+        static std::unordered_map<ImGuiID, State>& States()
+        {
+            static std::unordered_map<ImGuiID, State> states;
+            return states;
+        }
+
+        ImGuiID mId;
+        ImPlotAxisFlags mFlags = ImPlotAxisFlags_AutoFit;
+    };
 
     void GlfwErrorCallback(int error, const char* description)
     {
@@ -342,7 +390,8 @@ void View::DrawTrainingPlots()
 {
     // Four stacked plots sharing the x axis (batch index).
     static float rowRatios[] = { 3.f, 2.f, 1.5f, 1.2f };
-    const ImPlotAxisFlags autoFit = ImPlotAxisFlags_AutoFit;
+    const PlotZoom zoom("##progress");     // The x axes are linked, so the four plots zoom together.
+    const ImPlotAxisFlags autoFit = zoom.Flags();
     if (!ImPlot::BeginSubplots("##progress", 4, 1, ImVec2(-1.f, ImGui::GetContentRegionAvail().y),
                                ImPlotSubplotFlags_NoTitle | ImPlotSubplotFlags_LinkAllX, rowRatios))
         return;
@@ -357,6 +406,7 @@ void View::DrawTrainingPlots()
         smooth.LineColor = ImVec4(1.f, 0.6f, 0.2f, 1.f);
         smooth.LineWeight = 2.f;
         ImPlot::PlotLine("moving average", mSmoothedLoss.data(), int(mSmoothedLoss.size()), 1.0, 0.0, smooth);
+        zoom.Track();
         ImPlot::EndPlot();
     }
 
@@ -374,6 +424,7 @@ void View::DrawTrainingPlots()
             ImPlot::PlotLine("train", &mAccuracy[0].batch, &mAccuracy[0].train, count, spec);
             ImPlot::PlotLine("validation", &mAccuracy[0].batch, &mAccuracy[0].validation, count, spec);
         }
+        zoom.Track();
         ImPlot::EndPlot();
     }
 
@@ -381,6 +432,7 @@ void View::DrawTrainingPlots()
     {
         ImPlot::SetupAxes(nullptr, "||gradient||", autoFit, autoFit);
         ImPlot::PlotLine("gradient norm", mHistory.gradientNorm.data(), int(mHistory.gradientNorm.size()));
+        zoom.Track();
         ImPlot::EndPlot();
     }
 
@@ -389,6 +441,7 @@ void View::DrawTrainingPlots()
         ImPlot::SetupAxes("batch", "rate", autoFit, autoFit);
         ImPlot::SetupAxisFormat(ImAxis_Y1, "%.1e");
         ImPlot::PlotLine("learning rate", mHistory.learningRate.data(), int(mHistory.learningRate.size()));
+        zoom.Track();
         ImPlot::EndPlot();
     }
 
@@ -748,7 +801,8 @@ void View::DrawGraph()
             "strength of the kernel connecting two maps; with a drawn digit it is also scaled by how "
             "active the source map is.\n\nEdges into a dense layer show how much each source adds to "
             "the target's value: blue pushes it up, red down. Only the strongest ones per node are "
-            "drawn; hover over a node to see all of its connections.");
+            "drawn; hover over a node to see all of its connections.\n\nMouse wheel: zoom, drag: pan, "
+            "double-click: reset the view.");
         ImGui::PopTextWrapPos();
         ImGui::EndTooltip();
     }
@@ -798,22 +852,53 @@ void View::DrawGraph()
     const ImVec2 size(std::max(avail.x, 320.f), std::max(avail.y, 220.f));
     const ImVec2 p1(p0.x + size.x, p0.y + size.y);
     ImGui::InvisibleButton("##graph", size);
+    ImGui::SetItemKeyOwner(ImGuiKey_MouseWheelY);     // The wheel zooms the graph instead of scrolling the window.
     const bool canvasHovered = ImGui::IsItemHovered();
-    const ImVec2 mouse = ImGui::GetIO().MousePos;
+    const ImGuiIO& io = ImGui::GetIO();
+    const ImVec2 mouse = io.MousePos;
+
+    // Zoom (wheel, around the mouse) and pan (left-drag); double-click resets. The layout below is computed
+    // for a virtual canvas of size * zoom placed at p0 + pan, and clipped to the real one.
+    if (canvasHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+    {
+        mGraphZoom = 1.f;
+        mGraphPanX = mGraphPanY = 0.f;
+    }
+    else
+    {
+        if (canvasHovered && io.MouseWheel != 0.f)
+        {
+            const float zoom = std::clamp(mGraphZoom * std::pow(1.2f, io.MouseWheel), 1.f, 30.f);
+            const float k = zoom / mGraphZoom;      // Keep the point under the mouse in place.
+            mGraphPanX = (mouse.x - p0.x) - ((mouse.x - p0.x) - mGraphPanX) * k;
+            mGraphPanY = (mouse.y - p0.y) - ((mouse.y - p0.y) - mGraphPanY) * k;
+            mGraphZoom = zoom;
+        }
+        if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.f))
+        {
+            mGraphPanX += io.MouseDelta.x;
+            mGraphPanY += io.MouseDelta.y;
+        }
+    }
+    mGraphPanX = std::clamp(mGraphPanX, size.x * (1.f - mGraphZoom), 0.f);
+    mGraphPanY = std::clamp(mGraphPanY, size.y * (1.f - mGraphZoom), 0.f);
+    const ImVec2 v0(p0.x + mGraphPanX, p0.y + mGraphPanY);
+    const ImVec2 vsize(size.x * mGraphZoom, size.y * mGraphZoom);
 
     const float lineHeight = ImGui::GetTextLineHeight();
-    const float top = p0.y + 4.f;
-    const float height = std::max(50.f, size.y - 2.f * lineHeight - 12.f);   // Column titles below.
+    const float top = v0.y + 4.f;
+    const float height = std::max(50.f, vsize.y - 2.f * lineHeight - 12.f);  // Column titles below.
     const float labelWidth = ImGui::CalcTextSize("9 100%").x + 10.f;
-    const float left = p0.x + 4.f;
-    const float right = p1.x - labelWidth;
+    const float left = v0.x + 4.f;
+    const float right = v0.x + vsize.x - labelWidth;
     const float imageSize = std::min(height * 0.3f, (right - left) / float(stageCount + 1) * 0.8f);
     const float gap = (right - left - imageSize) / float(stageCount);
     for (int c = 0; c < stageCount; ++c)
     {
         Column& column = columns[c];
         column.x = left + imageSize + gap * (float(c) + 0.5f);
-        column.radius = std::clamp(0.36f * height / float(column.nodes), 1.5f, std::min(12.f, gap * 0.2f));
+        column.radius = std::clamp(0.36f * height / float(column.nodes), 1.5f,
+                                   std::max(1.5f, std::min(12.f * mGraphZoom, gap * 0.2f)));
     }
     const auto center = [&](int c, int i) {
         return ImVec2(columns[c].x, top + (float(i) + 0.5f) * height / float(columns[c].nodes));
@@ -1165,24 +1250,27 @@ void View::DrawParameterHistograms()
     if (ImPlot::BeginSubplots("##histograms", rows, 2, ImVec2(-1.f, ImGui::GetContentRegionAvail().y),
                               ImPlotSubplotFlags_NoTitle | ImPlotSubplotFlags_NoLegend))
     {
-        const ImPlotAxisFlags autoFit = ImPlotAxisFlags_AutoFit;
         for (const Model::NetworkSnapshot::Layer& layer : mSnapshot->layers)
         {
             const std::string weightsTitle = layer.name + " weights";
+            const PlotZoom weightsZoom(weightsTitle.c_str());
             if (ImPlot::BeginPlot(weightsTitle.c_str(), ImVec2(), ImPlotFlags_NoLegend))
             {
-                ImPlot::SetupAxes(nullptr, nullptr, autoFit, autoFit);
+                ImPlot::SetupAxes(nullptr, nullptr, weightsZoom.Flags(), weightsZoom.Flags());
                 ImPlot::PlotHistogram("weights", layer.weights.data(), int(layer.weights.size()), 40);
+                weightsZoom.Track();
                 ImPlot::EndPlot();
             }
             const std::string gradientTitle = layer.name + " gradients";
+            const PlotZoom gradientZoom(gradientTitle.c_str());
             if (ImPlot::BeginPlot(gradientTitle.c_str(), ImVec2(), ImPlotFlags_NoLegend))
             {
-                ImPlot::SetupAxes(nullptr, nullptr, autoFit, autoFit);
+                ImPlot::SetupAxes(nullptr, nullptr, gradientZoom.Flags(), gradientZoom.Flags());
                 ImPlotSpec spec;
                 spec.FillColor = ImVec4(1.f, 0.55f, 0.2f, 1.f);
                 ImPlot::PlotHistogram("gradients", layer.gradients.data(), int(layer.gradients.size()), 40, 1.0,
                                       ImPlotRange(), spec);
+                gradientZoom.Track();
                 ImPlot::EndPlot();
             }
         }
@@ -1326,10 +1414,10 @@ void View::DrawConfidence(const Model::Evaluation& evaluation)
                 evaluation.confidenceWrong.size(), mean(evaluation.confidenceWrong));
     ImGui::TextDisabled("Both histograms are normalized (density), since there are far fewer errors.");
 
-    if (ImPlot::BeginPlot("Confidence", ImVec2(-1.f, ImGui::GetContentRegionAvail().y),
-                          ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect))
+    const PlotZoom zoom("Confidence");
+    if (ImPlot::BeginPlot("Confidence", ImVec2(-1.f, ImGui::GetContentRegionAvail().y), ImPlotFlags_NoMenus))
     {
-        ImPlot::SetupAxes("top probability", "density", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("top probability", "density", zoom.Flags(), zoom.Flags());
         ImPlot::SetupLegend(ImPlotLocation_NorthWest);
         ImPlotSpec spec;
         spec.Flags = ImPlotHistogramFlags_Density;
@@ -1340,6 +1428,7 @@ void View::DrawConfidence(const Model::Evaluation& evaluation)
         spec.FillColor = ImVec4(0.95f, 0.3f, 0.3f, 1.f);
         ImPlot::PlotHistogram("wrong", evaluation.confidenceWrong.data(), int(evaluation.confidenceWrong.size()),
                               25, 1.0, ImPlotRange(0.0, 1.0), spec);
+        zoom.Track();
         ImPlot::EndPlot();
     }
 }
@@ -1421,14 +1510,14 @@ void View::DrawDatasetOverview(const Model::DatasetInfo& info)
     }
 
     const float availHeight = ImGui::GetContentRegionAvail().y;
-    if (ImPlot::BeginPlot("Images per digit", ImVec2(-1.f, availHeight * 0.45f),
-                          ImPlotFlags_NoMenus | ImPlotFlags_NoBoxSelect))
+    const PlotZoom zoom("Images per digit");
+    if (ImPlot::BeginPlot("Images per digit", ImVec2(-1.f, availHeight * 0.45f), ImPlotFlags_NoMenus))
     {
-        ImPlot::SetupAxes(nullptr, mNormalizeClassCounts ? "% of split" : "images",
-                          ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes(nullptr, mNormalizeClassCounts ? "% of split" : "images", zoom.Flags(), zoom.Flags());
         ImPlot::SetupAxisTicks(ImAxis_X1, DIGIT_TICKS, K, DIGIT_LABELS);
         ImPlot::SetupLegend(ImPlotLocation_North, ImPlotLegendFlags_Horizontal | ImPlotLegendFlags_Outside);
         ImPlot::PlotBarGroups(splitNames, values, Split::SPLIT_COUNT, K, 0.8);
+        zoom.Track();
         ImPlot::EndPlot();
     }
 
@@ -1490,10 +1579,11 @@ void View::DrawEmbeddings(const Model::DatasetInfo& info)
     }
     ImGui::Text("Variance explained: PC1 %.1f%%, PC2 %.1f%%", frame->explained[0] * 100.f, frame->explained[1] * 100.f);
 
+    const PlotZoom zoom("##embedding");
     if (ImPlot::BeginPlot("##embedding", ImVec2(-1.f, ImGui::GetContentRegionAvail().y),
                           ImPlotFlags_NoMenus | ImPlotFlags_NoTitle))
     {
-        ImPlot::SetupAxes("PC1", "PC2", ImPlotAxisFlags_AutoFit, ImPlotAxisFlags_AutoFit);
+        ImPlot::SetupAxes("PC1", "PC2", zoom.Flags(), zoom.Flags());
         ImPlot::SetupLegend(ImPlotLocation_East, ImPlotLegendFlags_Outside);
         ImPlot::PushColormap(ImPlotColormap_Deep);   // 10 qualitative colors, one per digit.
         for (int d = 0; d < K; ++d)
@@ -1507,6 +1597,7 @@ void View::DrawEmbeddings(const Model::DatasetInfo& info)
             ImPlot::PlotScatter(DIGIT_LABELS[d], frame->x.data() + first, frame->y.data() + first, count, spec);
         }
         ImPlot::PopColormap();
+        zoom.Track();
         ImPlot::EndPlot();
     }
 }
